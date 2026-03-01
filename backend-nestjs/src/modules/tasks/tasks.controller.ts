@@ -321,6 +321,41 @@ export class TasksController {
     status: 200,
     description: 'Детальная информация о задаче с историей событий',
     type: TaskResponseDto,
+    example: {
+      id: 'task_12345',
+      status: 'COMPLETED',
+      progress: 100,
+      audioUrl: 'https://example.com/audio.mp3',
+      model: 'v3_rnnt',
+      punctuationMode: 'pro',
+      diarizationEnabled: true,
+      transcriptText: 'Текст расшифровки...',
+      error: null,
+      createdAt: '2024-01-01T10:00:00Z',
+      updatedAt: '2024-01-01T10:05:00Z',
+      completedAt: '2024-01-01T10:05:00Z',
+      processingTimeMs: 300000,
+      audioDurationSec: 1800,
+      wordCount: 1500,
+      confidenceAvg: 0.95,
+      events: [
+        {
+          event_type: 'TASK_CREATED',
+          timestamp: '2024-01-01T10:00:00Z',
+          details: 'Задача создана'
+        },
+        {
+          event_type: 'TASK_ASSIGNED',
+          timestamp: '2024-01-01T10:01:00Z',
+          details: 'Назначена воркеру worker_001'
+        },
+        {
+          event_type: 'TASK_COMPLETED',
+          timestamp: '2024-01-01T10:05:00Z',
+          details: 'Задача успешно завершена'
+        }
+      ]
+    }
   })
   async getTask(@Param('taskId') taskId: string): Promise<TaskResponseDto> {
     const task = await this.tasksService.findOne(taskId);
@@ -371,6 +406,20 @@ export class TasksController {
     status: 200,
     description: 'Общее количество задач по различным статусам',
     type: TaskStatsResponseDto,
+    example: {
+      total_tasks: 1000,
+      pending_tasks: 5,
+      processing_tasks: 12,
+      completed_tasks: 950,
+      failed_tasks: 33,
+      today_tasks: 45,
+      total_audio_minutes: 15000,
+      total_text_characters: 250000,
+      avg_processing_time_ms: 180000,
+      success_rate: 96.7,
+      active_workers: 8,
+      queue_length: 17
+    }
   })
   async getStats(): Promise<TaskStatsResponseDto> {
     const stats = await this.tasksService.getStatistics();

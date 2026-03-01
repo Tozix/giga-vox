@@ -50,6 +50,45 @@ export class WorkersController {
     status: 200,
     description: 'Пагинированный список воркеров',
     type: WorkersPaginateDto,
+    example: {
+      data: [
+        {
+          id: 1,
+          nodeId: 'worker-gpu-001',
+          status: 'ONLINE',
+          activeJobs: 2,
+          maxQueue: 4,
+          capacityCpu: 16,
+          capacityMemMb: 32768,
+          version: '1.0.0',
+          lastSeenAt: '2024-01-01T10:00:00Z',
+          uptimeSeconds: 3600,
+          cpuUsagePercent: 45.2,
+          memoryUsagePercent: 67.8,
+          tasksCompleted: 150,
+          tasksFailed: 2,
+          avgProcessingTimeMs: 120000
+        },
+        {
+          id: 2,
+          nodeId: 'worker-cpu-002',
+          status: 'DRAINING',
+          activeJobs: 0,
+          maxQueue: 8,
+          capacityCpu: 32,
+          capacityMemMb: 65536,
+          version: '1.0.0',
+          lastSeenAt: '2024-01-01T10:00:00Z',
+          uptimeSeconds: 7200,
+          cpuUsagePercent: 12.5,
+          memoryUsagePercent: 23.1,
+          tasksCompleted: 200,
+          tasksFailed: 1,
+          avgProcessingTimeMs: 180000
+        }
+      ],
+      total: 2
+    }
   })
   async getAllWorkers(
     @Query() filters: FiltersDto,
