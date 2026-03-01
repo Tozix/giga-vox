@@ -1,10 +1,12 @@
 import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { EventEmitter2 } from '@nestjs/event-emitter';
 import { TaskStatus } from '@prisma/client';
 import * as fs from 'fs/promises';
 import { v4 as uuidv4 } from 'uuid';
 import { FiltersDto } from '../../../common/models/filters.dto';
 import { PrismaService } from '../../../core/prisma/prisma.service';
 import { TokensService } from '../../tokens/services/tokens.service';
+import { TASK_CREATED } from '../events/task.events';
 import { CreateTaskDto } from '../models/create-task.dto';
 
 /**
@@ -17,6 +19,7 @@ export class TasksService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly tokensService: TokensService,
+    private readonly eventEmitter: EventEmitter2,
   ) {}
 
   /**
@@ -50,7 +53,71 @@ export class TasksService {
         filePath,
         taskParams: dto as any,
       },
+    }).then((task) => {
+      this.eventEmitter.emit(TASK_CREATED, { taskId: task.taskId });
+      return task;
     });
+  }
+
+  /**
+   * Возвращает задачу в PENDING для повторной раздачи. Вызывается при отключении воркера.
+   */
+  async resetTasksAssignedToNode(nodeId: string) {
+    const result = await this.prisma.transcriptionTask.updateMany({
+      where: {
+        status: TaskStatus.PROCESSING,
+        assignedNodeId: nodeId,
+      },
+      data: {
+        status: TaskStatus.PENDING,
+        assignedNodeId: null,
+      },
+    });
+    if (result.count > 0) {
+      this.logger.log(
+        `Задачи, назначенные отключённому воркеру ${nodeId}, возвращены в PENDING: ${result.count}`,
+      );
+    }
+    return result;
+  }
+
+  /**
+   * Возвращает в PENDING задачи, назначенные нодам, которых нет в списке подключённых.
+   * Вызывается при подключении воркера, чтобы «призрачные» назначения сразу раздались.
+   */
+  async resetTasksAssignedToDisconnectedNodes(connectedNodeIds: string[]) {
+    const connectedSet = new Set(connectedNodeIds);
+    const stuck = await this.prisma.transcriptionTask.findMany({
+      where: {
+        status: TaskStatus.PROCESSING,
+        assignedNodeId: { not: null },
+      },
+      select: { taskId: true, assignedNodeId: true },
+    });
+    const toReset = stuck.filter(
+      (t) => t.assignedNodeId && !connectedSet.has(t.assignedNodeId),
+    );
+    if (toReset.length === 0) return { count: 0 };
+    const taskIds = toReset.map((t) => t.taskId);
+    await this.prisma.transcriptionTask.updateMany({
+      where: { taskId: { in: taskIds } },
+      data: { status: TaskStatus.PENDING, assignedNodeId: null },
+    });
+    this.logger.log(
+      `Задачи, назначенные отключённым нодам, возвращены в PENDING: ${toReset.length}`,
+    );
+    return { count: toReset.length };
+  }
+
+  /**
+   * Возвращает статус задачи по taskId (для идемпотентной обработки результата).
+   */
+  async getTaskStatus(taskId: string): Promise<{ status: TaskStatus } | null> {
+    const task = await this.prisma.transcriptionTask.findUnique({
+      where: { taskId },
+      select: { status: true },
+    });
+    return task;
   }
 
   /**

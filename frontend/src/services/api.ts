@@ -26,6 +26,7 @@ class ApiService {
     this.api = axios.create({
       baseURL: config.apiUrl,
       headers: { 'Content-Type': 'application/json' },
+      timeout: 15000,
     })
 
     this.api.interceptors.request.use((cfg) => {

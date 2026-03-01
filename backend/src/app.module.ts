@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
+import { EventEmitterModule } from '@nestjs/event-emitter';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
 import configuration from './core/config/configuration';
@@ -15,6 +16,7 @@ import { WorkersModule } from './modules/workers/workers.module';
       isGlobal: true,
       load: [configuration],
     }),
+    EventEmitterModule.forRoot(),
     CoreModule,
     AuthModule,
     TasksModule,

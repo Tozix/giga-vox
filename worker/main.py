@@ -27,6 +27,8 @@ from services.node_protocol import (
     TaskProgressPayload,
     TaskResultPayload,
     TaskFailedPayload,
+    TaskAcceptPayload,
+    TaskRejectPayload,
 )
 from services.task_executor import (
     init_torch,
@@ -45,6 +47,10 @@ _active_jobs = 0
 _active_lock = asyncio.Lock()
 _running_tasks: Dict[str, asyncio.Task] = {}
 _shutdown_event = asyncio.Event()
+
+# Буфер результатов, не отправленных из-за разрыва соединения (досылаем при реконнекте)
+_pending_results: list[Dict[str, Any]] = []
+_pending_results_lock = asyncio.Lock()
 
 # Socket.io клиент
 sio = socketio.AsyncClient(
@@ -84,6 +90,18 @@ async def _send_heartbeat():
 @sio.event(namespace="/ws/node")
 async def connect():
     logger.info(f"Подключено к Master (NodeID: {NODE_ID})")
+    async with _pending_results_lock:
+        for item in _pending_results:
+            event = item.get("_event")
+            payload = {k: v for k, v in item.items() if k != "_event"}
+            try:
+                if event == "task_result":
+                    await sio.emit("task_result", payload, namespace="/ws/node")
+                elif event == "task_failed":
+                    await sio.emit("task_failed", payload, namespace="/ws/node")
+            except Exception as e:
+                logger.warn(f"Ошибка досылки результата после реконнекта: {e}")
+        _pending_results.clear()
 
 @sio.event(namespace="/ws/node")
 async def disconnect():
@@ -102,11 +120,33 @@ async def on_task_offer(data: Dict[str, Any]):
     async with _active_lock:
         if _active_jobs >= config.NODE_MAX_QUEUE:
             logger.warn(f"Задача {offer.task_id} отклонена: очередь полна")
-            # Master сам поймет по heartbeat или таймауту, 
-            # но можно добавить явный reject если нужно в gateway
+            try:
+                await sio.emit(
+                    "task_reject",
+                    TaskRejectPayload(
+                        task_id=offer.task_id,
+                        attempt=offer.attempt,
+                        reason="queue full",
+                    ).model_dump(),
+                    namespace="/ws/node",
+                )
+            except Exception:
+                pass
             return
 
         _active_jobs += 1
+
+    try:
+        await sio.emit(
+            "task_accept",
+            TaskAcceptPayload(task_id=offer.task_id, attempt=offer.attempt).model_dump(),
+            namespace="/ws/node",
+        )
+    except Exception as e:
+        async with _active_lock:
+            _active_jobs = max(0, _active_jobs - 1)
+        logger.error(f"Не удалось отправить task_accept: {e}")
+        return
 
     logger.info(f"Принята задача {offer.task_id} (модель: {offer.model})")
     
@@ -149,18 +189,37 @@ async def _run_task(offer: TaskOfferPayload):
             duration_seconds=result.get("duration_seconds"),
             extended_result=result["extended_result"],
         )
-        await sio.emit("task_result", res.model_dump(), namespace="/ws/node")
-        logger.info(f"Задача {offer.task_id} успешно завершена")
+        payload = res.model_dump()
+        try:
+            if sio.connected:
+                await sio.emit("task_result", payload, namespace="/ws/node")
+                logger.info(f"Задача {offer.task_id} успешно завершена")
+            else:
+                async with _pending_results_lock:
+                    _pending_results.append({**payload, "_event": "task_result"})
+                logger.info(f"Задача {offer.task_id} завершена, результат в буфере (соединение разорвано)")
+        except Exception as e:
+            async with _pending_results_lock:
+                _pending_results.append({**payload, "_event": "task_result"})
+            logger.warn(f"Не удалось отправить task_result, результат в буфере: {e}")
 
     except Exception as e:
         logger.error(f"Ошибка при выполнении задачи {offer.task_id}: {e}", exc_info=True)
         fail = TaskFailedPayload(
             task_id=offer.task_id, attempt=offer.attempt, error=str(e),
         )
+        payload = fail.model_dump()
         try:
-            await sio.emit("task_failed", fail.model_dump(), namespace="/ws/node")
-        except Exception:
-            pass
+            if sio.connected:
+                await sio.emit("task_failed", payload, namespace="/ws/node")
+            else:
+                async with _pending_results_lock:
+                    _pending_results.append({**payload, "_event": "task_failed"})
+                logger.info("Ошибка задачи записана в буфер (соединение разорвано)")
+        except Exception as send_err:
+            async with _pending_results_lock:
+                _pending_results.append({**payload, "_event": "task_failed"})
+            logger.warn(f"Не удалось отправить task_failed, результат в буфере: {send_err}")
     finally:
         async with _active_lock:
             _active_jobs = max(0, _active_jobs - 1)

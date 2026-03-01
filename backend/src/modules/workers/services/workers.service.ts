@@ -4,12 +4,23 @@ import { FiltersDto } from '../../../common/models/filters.dto';
 import { PrismaService } from '../../../core/prisma/prisma.service';
 import { CreateWorkerDto } from '../models/create-worker.dto';
 
+/** Состояние ноды из последнего heartbeat (in-memory для мониторинга). */
+export interface NodeStateSnapshot {
+  nodeId: string;
+  activeJobs: number;
+  runningTaskIds: string[];
+  lastSeenAt: Date;
+  maxQueue: number;
+}
+
 /**
  * Сервис для управления вычислительными узлами (воркерами)
  */
 @Injectable()
 export class WorkersService {
   private readonly logger = new Logger(WorkersService.name);
+  /** Кэш состояния нод из heartbeat для мониторинга очереди */
+  private readonly nodeStateCache = new Map<string, NodeStateSnapshot>();
 
   constructor(private readonly prisma: PrismaService) {}
 
@@ -22,11 +33,13 @@ export class WorkersService {
       update: {
         status: NodeStatus.ONLINE,
         lastSeenAt: new Date(),
+        activeJobs: 0,
       },
       create: {
         nodeId,
         status: NodeStatus.ONLINE,
         lastSeenAt: new Date(),
+        activeJobs: 0,
       },
     });
   }
@@ -35,6 +48,7 @@ export class WorkersService {
    * Устанавливает статус воркера в оффлайн
    */
   async setNodeOffline(nodeId: string) {
+    this.nodeStateCache.delete(nodeId);
     return this.prisma.workerNode.updateMany({
       where: { nodeId },
       data: {
@@ -44,18 +58,39 @@ export class WorkersService {
   }
 
   /**
-   * Обновляет пульс (heartbeat) воркера с данными о ресурсах
+   * Обновляет пульс (heartbeat) воркера с данными о ресурсах.
+   * Воркер (Python) присылает snake_case: active_jobs, max_queue, cpu_cores, mem_total_mb.
    */
   async updateHeartbeat(nodeId: string, data: any) {
+    const resources = data?.resources ?? {};
+    const activeJobs =
+      resources.active_jobs ?? resources.activeJobs ?? 0;
+    const maxQueue =
+      resources.max_queue ?? resources.maxQueue ?? 4;
+    const capacityCpu =
+      resources.cpu_cores ?? resources.capacityCpu ?? resources.cpuCores;
+    const capacityMemMb =
+      resources.mem_total_mb ?? resources.capacityMemMb ?? resources.memTotalMb;
+
     return this.prisma.workerNode.update({
       where: { nodeId },
       data: {
         lastSeenAt: new Date(),
-        activeJobs: data.resources?.activeJobs || 0,
-        capacityCpu: data.resources?.cpuCores,
-        capacityMemMb: data.resources?.memTotalMb,
-        maxQueue: data.resources?.maxQueue,
+        activeJobs: Number(activeJobs),
+        maxQueue: Number(maxQueue),
+        capacityCpu: capacityCpu != null ? Number(capacityCpu) : undefined,
+        capacityMemMb: capacityMemMb != null ? Number(capacityMemMb) : undefined,
       },
+    }).then((node) => {
+      const runningTaskIds = Array.isArray(data?.running_tasks) ? data.running_tasks : [];
+      this.nodeStateCache.set(nodeId, {
+        nodeId,
+        activeJobs: node.activeJobs,
+        runningTaskIds,
+        lastSeenAt: node.lastSeenAt ?? new Date(),
+        maxQueue: node.maxQueue,
+      });
+      return node;
     });
   }
 
@@ -102,21 +137,23 @@ export class WorkersService {
   }
 
   /**
-   * Находит наиболее подходящий (наименее загруженный) доступный воркер
+   * Находит наиболее подходящий (наименее загруженный) доступный воркер.
+   * Если передан connectedNodeIds, учитываются только ноды с активным WebSocket-соединением.
    */
-  async findAvailableNode() {
-    return this.prisma.workerNode.findFirst({
-      where: {
-        status: NodeStatus.ONLINE,
-        activeJobs: {
-          lt: this.prisma.workerNode.fields.maxQueue,
-        },
-      },
+  async findAvailableNode(connectedNodeIds?: string[]) {
+    const nodes = await this.prisma.workerNode.findMany({
+      where: { status: NodeStatus.ONLINE },
       orderBy: [
-        { activeJobs: 'asc' }, // Сначала те, у кого меньше задач
-        { lastSeenAt: 'desc' }, // Затем самые свежие
+        { activeJobs: 'asc' },
+        { lastSeenAt: 'desc' },
       ],
     });
+    const filtered =
+      connectedNodeIds && connectedNodeIds.length > 0
+        ? nodes.filter((n) => connectedNodeIds.includes(n.nodeId))
+        : nodes;
+    const available = filtered.find((n) => n.activeJobs < n.maxQueue);
+    return available ?? null;
   }
 
   /**
@@ -163,5 +200,12 @@ export class WorkersService {
       where: { status: NodeStatus.ONLINE },
       select: { nodeId: true },
     });
+  }
+
+  /**
+   * Состояние очереди воркеров из последних heartbeat (для мониторинга).
+   */
+  getNodeStatesForMonitoring(): NodeStateSnapshot[] {
+    return Array.from(this.nodeStateCache.values());
   }
 }

@@ -19,6 +19,7 @@ import { FiltersDto } from '../../common/models/filters.dto';
 import { GlobalRole } from '../../common/models/global-role.enum';
 import { Roles } from '../../core/decorators/roles.decorator';
 import { CreateWorkerDto } from './models/create-worker.dto';
+import { WorkerQueueStateDto } from './models/worker-queue-state.dto';
 import { WorkerResponseDto } from './models/worker-response.dto';
 import { WorkersPaginateDto } from './models/workers-paginate.dto';
 import { WorkersService } from './services/workers.service';
@@ -58,6 +59,33 @@ export class WorkersController {
     return {
       data: nodes.map((node) => Object.assign(new WorkerResponseDto(), node)),
       total,
+    };
+  }
+
+  /**
+   * Состояние очереди воркеров (из последних heartbeat): активные задачи, список taskId в работе.
+   */
+  @Get('queue-state')
+  @ApiOperation({
+    summary: 'Состояние очереди воркеров',
+    description:
+      'Возвращает по каждому подключённому воркеру: activeJobs, runningTaskIds, lastSeenAt, maxQueue. ' +
+      'Данные обновляются из heartbeat.',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'Состояние очередей по нодам',
+  })
+  getQueueState(): { nodes: WorkerQueueStateDto[] } {
+    const nodes = this.workersService.getNodeStatesForMonitoring();
+    return {
+      nodes: nodes.map((n) => ({
+        nodeId: n.nodeId,
+        activeJobs: n.activeJobs,
+        runningTaskIds: n.runningTaskIds,
+        lastSeenAt: n.lastSeenAt,
+        maxQueue: n.maxQueue,
+      })),
     };
   }
 

@@ -1,5 +1,6 @@
 import { forwardRef, Inject, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { EventEmitter2 } from '@nestjs/event-emitter';
 import {
   ConnectedSocket,
   MessageBody,
@@ -9,8 +10,11 @@ import {
   WebSocketGateway,
   WebSocketServer,
 } from '@nestjs/websockets';
+import { TaskStatus } from '@prisma/client';
 import { Server, Socket } from 'socket.io';
+import { WORKERS_CONNECTED, WORKERS_DISCONNECT } from '../../tasks/events/task.events';
 import { TasksService } from '../../tasks/services/tasks.service';
+import { TaskScheduler } from './task.scheduler';
 import { WorkersService } from './workers.service';
 
 /**
@@ -35,9 +39,19 @@ export class WorkersGateway
   constructor(
     private readonly config: ConfigService,
     private readonly workersService: WorkersService,
-    @Inject(forwardRef(() => TasksService))
     private readonly tasksService: TasksService,
+    @Inject(forwardRef(() => TaskScheduler))
+    private readonly taskScheduler: TaskScheduler,
+    private readonly eventEmitter: EventEmitter2,
   ) {}
+
+  /**
+   * Возвращает nodeId всех воркеров, у которых сейчас открыто WebSocket-соединение.
+   * Используется, чтобы не назначать задачи «призрачным» нодам (в БД ONLINE, но отключённым).
+   */
+  getConnectedNodeIds(): string[] {
+    return [...new Set(this.connections.values())];
+  }
 
   /**
    * Вызывается при подключении нового воркера.
@@ -64,6 +78,12 @@ export class WorkersGateway
     await client.join(`node_${nodeId}`);
     await this.workersService.setNodeOnline(nodeId);
 
+    // Сбрасываем в PENDING задачи, назначенные «призрачным» нодам (нет в текущем списке подключённых)
+    await this.tasksService.resetTasksAssignedToDisconnectedNodes(
+      this.getConnectedNodeIds(),
+    );
+    this.eventEmitter.emit(WORKERS_CONNECTED);
+
     this.logger.log(`Воркер ${nodeId} подключен (${client.id})`);
   }
 
@@ -74,8 +94,10 @@ export class WorkersGateway
     const nodeId = this.connections.get(client.id);
     if (nodeId) {
       await this.workersService.setNodeOffline(nodeId);
+      await this.tasksService.resetTasksAssignedToNode(nodeId);
       await client.leave(`node_${nodeId}`);
       this.connections.delete(client.id);
+      this.eventEmitter.emit(WORKERS_DISCONNECT, { nodeId });
       this.logger.log(`Воркер ${nodeId} отключен`);
     }
   }
@@ -91,6 +113,30 @@ export class WorkersGateway
     const nodeId = this.connections.get(client.id);
     if (nodeId) {
       await this.workersService.updateHeartbeat(nodeId, data);
+      return { ok: true };
+    }
+  }
+
+  @SubscribeMessage('task_accept')
+  async handleTaskAccept(
+    @ConnectedSocket() client: Socket,
+    @MessageBody() data: any,
+  ) {
+    const nodeId = this.connections.get(client.id);
+    if (nodeId && data?.task_id != null) {
+      await this.taskScheduler.acceptOffer(data.task_id, nodeId);
+      return { ok: true };
+    }
+  }
+
+  @SubscribeMessage('task_reject')
+  async handleTaskReject(
+    @ConnectedSocket() client: Socket,
+    @MessageBody() data: any,
+  ) {
+    const nodeId = this.connections.get(client.id);
+    if (nodeId && data?.task_id != null) {
+      this.taskScheduler.rejectOffer(data.task_id);
       return { ok: true };
     }
   }
@@ -117,6 +163,7 @@ export class WorkersGateway
 
   /**
    * Обработчик успешного завершения задачи.
+   * Идемпотентность: принимаем результат только если задача в статусе PROCESSING (поздний результат после реконнекта).
    */
   @SubscribeMessage('task_result')
   async handleTaskResult(
@@ -126,17 +173,27 @@ export class WorkersGateway
     const nodeId = this.connections.get(client.id);
     this.logger.log(`Результаты задачи от ${nodeId}: ${data.task_id}`);
 
-    if (data.task_id) {
-      await this.tasksService.completeTask(data.task_id, data);
+    if (!data.task_id) return;
 
-      if (nodeId) {
-        await this.workersService.decrementActiveJobs(nodeId);
-      }
+    const taskMeta = await this.tasksService.getTaskStatus(data.task_id);
+    if (!taskMeta) {
+      this.logger.warn(`task_result: задача ${data.task_id} не найдена`);
+      return;
     }
+    if (taskMeta.status !== TaskStatus.PROCESSING) {
+      this.logger.debug(
+        `task_result: задача ${data.task_id} уже в статусе ${taskMeta.status}, пропуск (идемпотентность)`,
+      );
+      return;
+    }
+
+    await this.tasksService.completeTask(data.task_id, data);
+    // activeJobs обновляются из heartbeat воркера, декремент не нужен
   }
 
   /**
    * Обработчик ошибки выполнения задачи.
+   * Идемпотентность: принимаем только если задача в статусе PROCESSING.
    */
   @SubscribeMessage('task_failed')
   async handleTaskFailed(
@@ -148,12 +205,21 @@ export class WorkersGateway
       `Ошибка задачи от ${nodeId}: ${data.task_id} - ${data.error}`,
     );
 
-    if (data.task_id) {
-      await this.tasksService.failTask(data.task_id, data.error);
+    if (!data.task_id) return;
 
-      if (nodeId) {
-        await this.workersService.decrementActiveJobs(nodeId);
-      }
+    const taskMeta = await this.tasksService.getTaskStatus(data.task_id);
+    if (!taskMeta) {
+      this.logger.warn(`task_failed: задача ${data.task_id} не найдена`);
+      return;
     }
+    if (taskMeta.status !== TaskStatus.PROCESSING) {
+      this.logger.debug(
+        `task_failed: задача ${data.task_id} уже в статусе ${taskMeta.status}, пропуск (идемпотентность)`,
+      );
+      return;
+    }
+
+    await this.tasksService.failTask(data.task_id, data.error);
+    // activeJobs обновляются из heartbeat воркера, декремент не нужен
   }
 }
