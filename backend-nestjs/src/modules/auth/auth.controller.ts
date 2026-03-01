@@ -4,6 +4,7 @@ import {
   Controller,
   Get,
   Post,
+  Query,
   Request,
   UnauthorizedException,
   UseGuards,
@@ -13,6 +14,7 @@ import { AuthGuard } from '@nestjs/passport';
 import {
   ApiBearerAuth,
   ApiOperation,
+  ApiQuery,
   ApiResponse,
   ApiTags,
 } from '@nestjs/swagger';
@@ -20,6 +22,7 @@ import type { AuthenticatedRequest } from './models/authenticated-request.interf
 import { LoginResponseDto } from './models/login-response.dto';
 import { LoginDto } from './models/login.dto';
 import { ProfileResponseDto } from './models/profile-response.dto';
+import { VerifyResponseDto } from './models/verify-response.dto';
 import { AuthService } from './services/auth.service';
 
 /**
@@ -78,5 +81,55 @@ export class AuthController {
   })
   getProfile(@Request() req: AuthenticatedRequest): ProfileResponseDto {
     return Object.assign(new ProfileResponseDto(), req.user);
+  }
+
+  /**
+   * Проверяет валидность токена
+   */
+  @Get('verify')
+  @ApiOperation({
+    summary: 'Проверка токена',
+    description: 'Проверяет действителен ли переданный JWT токен.',
+  })
+  @ApiQuery({
+    name: 'token',
+    required: true,
+    description: 'JWT токен для проверки',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'Результат проверки токена',
+    type: VerifyResponseDto,
+  })
+  async verify(@Query('token') token: string): Promise<VerifyResponseDto> {
+    const payload = (await this.authService.validateToken(token)) as any;
+    const response = new VerifyResponseDto();
+
+    if (payload && payload.username) {
+      response.valid = true;
+      response.username = payload.username;
+    } else {
+      response.valid = false;
+    }
+
+    return response;
+  }
+
+  /**
+   * Выход из системы
+   */
+  @Post('logout')
+  @ApiOperation({
+    summary: 'Выход из системы',
+    description: 'Аннулирование сессии (на клиенте).',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'Успешный выход.',
+  })
+  async logout(): Promise<{ success: boolean }> {
+    // Поскольку мы используем JWT (stateless), выход происходит путем
+    // удаления токена на стороне клиента. На сервере мы просто возвращаем success.
+    return { success: true };
   }
 }

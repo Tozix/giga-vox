@@ -100,8 +100,10 @@ class ApiService {
   }
 
   async getTokens(): Promise<ApiToken[]> {
-    const response = await this.api.get<ApiToken[]>("/api/v1/admin/tokens");
-    return response.data;
+    const response = await this.api.get<any>("/api/v1/admin/tokens");
+    return Array.isArray(response.data)
+      ? response.data
+      : response.data?.data || [];
   }
 
   async getToken(tokenId: number): Promise<ApiToken> {
@@ -135,8 +137,10 @@ class ApiService {
 
   // Workers endpoints
   async getWorkers(): Promise<WorkerNode[]> {
-    const response = await this.api.get<WorkerNode[]>("/api/v1/workers");
-    return response.data;
+    const response = await this.api.get<any>("/api/v1/workers");
+    return Array.isArray(response.data)
+      ? response.data
+      : response.data?.data || [];
   }
 
   // Transcription endpoints (используют API токен, не админский JWT)

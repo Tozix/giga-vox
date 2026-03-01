@@ -139,25 +139,25 @@ export class TokensService {
     });
 
     return {
-      totalRequests: token.statistics.reduce(
+      total_requests: token.statistics.reduce(
         (sum, s) => sum + s.requestsCount,
         0,
       ),
-      totalAudioMinutes: token.statistics.reduce(
+      total_audio_minutes: token.statistics.reduce(
         (sum, s) => sum + s.audioMinutes,
         0,
       ),
-      totalTextCharacters: token.statistics.reduce(
+      total_text_characters: token.statistics.reduce(
         (sum, s) => sum + s.textCharacters,
         0,
       ),
-      totalTasks: token._count.tasks,
-      completedTasks,
-      dailyStatistics: token.statistics.map((s) => ({
+      total_tasks: token._count.tasks,
+      completed_tasks: completedTasks,
+      daily_statistics: token.statistics.map((s) => ({
         date: s.date.toISOString(),
         requests: s.requestsCount,
-        audioMinutes: s.audioMinutes,
-        textCharacters: s.textCharacters,
+        audio_minutes: s.audioMinutes,
+        text_characters: s.textCharacters,
       })),
     };
   }
