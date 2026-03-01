@@ -1,0 +1,302 @@
+from __future__ import annotations
+
+import os
+import platform
+import sys
+import tempfile
+from typing import Any, Dict, List, Optional
+
+import torch
+from pydub import AudioSegment
+
+from config.config import Config
+from logger import NestLogger
+
+
+class SpeakerDiarizationService:
+    def __init__(self, config: Config):
+        self.config = config
+        self.logger = NestLogger(
+            name="SpeakerDiarizationService",
+            level=config.LOG_LEVEL,
+            context="Diarization",
+        )
+        self.max_speakers = int(getattr(config, "DIARIZATION_MAX_SPEAKERS", 6))
+        self.senko_diarizer = None
+        self._init_senko()
+
+    def diarize(
+        self,
+        audio_path: str,
+        speaker_mode: str = "fixed_2",
+        num_speakers: Optional[int] = None,
+        max_speakers: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        return self._diarize_senko(
+            audio_path=audio_path,
+            speaker_mode=speaker_mode,
+            num_speakers=num_speakers,
+            max_speakers=max_speakers,
+        )
+
+    def _diarize_senko(
+        self,
+        audio_path: str,
+        speaker_mode: str = "fixed_2",
+        num_speakers: Optional[int] = None,
+        max_speakers: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        with tempfile.NamedTemporaryFile(suffix=".wav") as tmp_wav:
+            audio = AudioSegment.from_file(audio_path)
+            audio = audio.set_frame_rate(16000).set_channels(1).set_sample_width(2)
+            audio.export(tmp_wav.name, format="wav")
+
+            diarization_result = self.senko_diarizer.diarize(tmp_wav.name, generate_colors=False)
+            merged_segments = (diarization_result or {}).get("merged_segments") or []
+
+        if not merged_segments:
+            return []
+
+        label_map: Dict[str, int] = {}
+        next_id = 1
+        segments: List[Dict[str, Any]] = []
+        for seg in merged_segments:
+            raw_label = str(seg.get("speaker", "SPEAKER_01"))
+            if raw_label not in label_map:
+                label_map[raw_label] = next_id
+                next_id += 1
+            speaker_id = label_map[raw_label]
+            segments.append(
+                {
+                    "start": round(float(seg.get("start", 0.0)), 3),
+                    "end": round(float(seg.get("end", 0.0)), 3),
+                    "speaker_id": speaker_id,
+                    "speaker": f"SPEAKER {speaker_id}",
+                }
+            )
+
+        if speaker_mode == "fixed_2":
+            target = int(num_speakers or 2)
+            segments = self._collapse_to_n_speakers(segments, target)
+        elif max_speakers:
+            segments = self._collapse_to_n_speakers(segments, int(max_speakers))
+
+        return sorted(segments, key=lambda x: x["start"])
+
+    def assign_speakers_to_asr_segments(
+        self,
+        asr_segments: List[Dict[str, Any]],
+        diarization_segments: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        if not asr_segments:
+            return []
+        if not diarization_segments:
+            result = []
+            for s in asr_segments:
+                text = (s.get("text") or "").strip()
+                if not text:
+                    continue
+                result.append({
+                    "start": s["start"],
+                    "end": s["end"],
+                    "text": text,
+                    "speaker_id": 1,
+                    "speaker": "SPEAKER 1",
+                })
+            return result
+
+        mapped: List[Dict[str, Any]] = []
+        for asr_seg in asr_segments:
+            text = (asr_seg.get("text") or "").strip()
+            if not text:
+                continue
+            start = float(asr_seg["start"])
+            end = float(asr_seg["end"])
+            speaker = self._speaker_by_overlap(start, end, diarization_segments)
+            mapped.append(
+                {
+                    "start": round(start, 3),
+                    "end": round(end, 3),
+                    "text": text,
+                    "speaker_id": speaker,
+                    "speaker": f"SPEAKER {speaker}",
+                }
+            )
+        return mapped
+
+    def build_output_variants(
+        self,
+        assigned_segments: List[Dict[str, Any]],
+        raw_text: str,
+        normalized_text: str,
+    ) -> Dict[str, Any]:
+        speaker_lines: List[str] = []
+        speaker_ts_lines: List[str] = []
+        for seg in assigned_segments:
+            speaker = seg.get("speaker", "SPEAKER 1")
+            text = seg.get("text") or ""
+            speaker_lines.append(f"{speaker}: {text}")
+            speaker_ts_lines.append(
+                f"[{self._fmt_ts(seg['start'])} - {self._fmt_ts(seg['end'])}] {speaker}: {text}"
+            )
+
+        return {
+            "raw_text": raw_text or "",
+            "normalized_text": normalized_text or "",
+            "speaker_text": "\n".join(speaker_lines).strip(),
+            "speaker_text_with_timestamps": "\n".join(speaker_ts_lines).strip(),
+            "segments": assigned_segments,
+            "variants": {
+                "raw": raw_text or "",
+                "normalized": normalized_text or "",
+                "speaker_plain": "\n".join(speaker_lines).strip(),
+                "speaker_timestamps": "\n".join(speaker_ts_lines).strip(),
+                "segments_json": assigned_segments,
+            },
+        }
+
+    def _speaker_by_overlap(
+        self,
+        start: float,
+        end: float,
+        diarization_segments: List[Dict[str, Any]],
+    ) -> int:
+        best_speaker = 1
+        best_overlap = -1.0
+        for seg in diarization_segments:
+            ov = max(0.0, min(end, seg["end"]) - max(start, seg["start"]))
+            if ov > best_overlap:
+                best_overlap = ov
+                best_speaker = int(seg.get("speaker_id", 1))
+        return best_speaker
+
+    @staticmethod
+    def _fmt_ts(seconds: float) -> str:
+        total_ms = int(round(seconds * 1000))
+        mins = total_ms // 60000
+        secs = (total_ms % 60000) // 1000
+        ms = total_ms % 1000
+        return f"{mins:02d}:{secs:02d}.{ms:03d}"
+
+    @staticmethod
+    def build_output_variants_fallback(
+        asr_segments: List[Dict[str, Any]],
+        raw_text: str,
+        normalized_text: str,
+    ) -> Dict[str, Any]:
+        """Формирует output_variants при падении диаризации (все сегменты -> SPEAKER 1)."""
+        assigned = []
+        for s in asr_segments:
+            text = (s.get("text") or "").strip()
+            if not text:
+                continue
+            assigned.append({
+                "start": s["start"],
+                "end": s["end"],
+                "text": text,
+                "speaker_id": 1,
+                "speaker": "SPEAKER 1",
+            })
+        speaker_lines = [f"{seg['speaker']}: {seg.get('text') or ''}" for seg in assigned]
+        speaker_ts_lines = [
+            f"[{SpeakerDiarizationService._fmt_ts(s['start'])} - {SpeakerDiarizationService._fmt_ts(s['end'])}] {s['speaker']}: {s.get('text') or ''}"
+            for s in assigned
+        ]
+        return {
+            "raw_text": raw_text or "",
+            "normalized_text": normalized_text or "",
+            "speaker_text": "\n".join(speaker_lines).strip(),
+            "speaker_text_with_timestamps": "\n".join(speaker_ts_lines).strip(),
+            "segments": assigned,
+            "variants": {
+                "raw": raw_text or "",
+                "normalized": normalized_text or "",
+                "speaker_plain": "\n".join(speaker_lines).strip(),
+                "speaker_timestamps": "\n".join(speaker_ts_lines).strip(),
+                "segments_json": assigned,
+            },
+        }
+
+    def _collapse_to_n_speakers(self, segments: List[Dict[str, Any]], target_speakers: int) -> List[Dict[str, Any]]:
+        if not segments:
+            return []
+        if target_speakers <= 0:
+            return segments
+        totals: Dict[int, float] = {}
+        for s in segments:
+            sid = int(s["speaker_id"])
+            totals[sid] = totals.get(sid, 0.0) + max(0.0, float(s["end"]) - float(s["start"]))
+        top = sorted(totals.items(), key=lambda x: x[1], reverse=True)[:target_speakers]
+        if len(top) <= 1:
+            return segments
+        main_ids = {speaker_id for speaker_id, _ in top}
+        remap = {speaker_id: idx + 1 for idx, (speaker_id, _) in enumerate(top)}
+        fallback = top[0][0]
+        collapsed: List[Dict[str, Any]] = []
+        for s in segments:
+            sid = int(s["speaker_id"])
+            final_sid = sid if sid in main_ids else fallback
+            mapped = remap.get(final_sid, 1)
+            collapsed.append(
+                {
+                    "start": s["start"],
+                    "end": s["end"],
+                    "speaker_id": mapped,
+                    "speaker": f"SPEAKER {mapped}",
+                }
+            )
+        return collapsed
+
+    @staticmethod
+    def _auto_numba_jit_guard() -> bool:
+        """На ARM64 numba/llvmlite падает — выставляем NUMBA_DISABLE_JIT до импорта senko."""
+        arch = platform.machine().lower()
+        is_arm64 = "aarch64" in arch or "arm64" in arch
+        if is_arm64 and os.environ.get("NUMBA_DISABLE_JIT") != "1":
+            os.environ["NUMBA_DISABLE_JIT"] = "1"
+        return is_arm64
+
+    def _init_senko(self) -> None:
+        is_arm64 = self._auto_numba_jit_guard()
+        device = getattr(self.config, "DIARIZATION_DEVICE", "auto")
+        if device == "auto" and not torch.cuda.is_available():
+            device = "cpu"
+        vad_param = "silero" if (is_arm64 or device == "cpu") else "auto"
+        warmup_param = not is_arm64
+        senko_ver = "?"
+        try:
+            import senko
+            senko_ver = getattr(senko, "__version__", "?")
+            self.senko_diarizer = senko.Diarizer(
+                device=device,
+                vad=vad_param,
+                warmup=warmup_param,
+                quiet=True,
+            )
+        except Exception as e:
+            arch = platform.machine().lower()
+            hint = ""
+            if "aarch64" in arch or "arm64" in arch:
+                hint = " На ARM64 попробуйте TORCH_VARIANT=cpu при установке (./scripts/install_local.sh)."
+            self.logger.error(
+                "Senko init failed: arch=%r platform=%r torch=%r senko=%r device=%r: %s.%s",
+                platform.machine(),
+                sys.platform,
+                torch.__version__,
+                senko_ver,
+                device,
+                e,
+                hint,
+                exc_info=True,
+            )
+            raise RuntimeError(
+                f"Ошибка инициализации senko ({e}).{hint} "
+                "Проверка: python scripts/smoke_senko.py"
+            ) from e
+        self.logger.info(
+            "Инициализирован senko diarization (arch=%s, device=%s, vad=%s, warmup=%s)",
+            platform.machine(),
+            device,
+            vad_param,
+            warmup_param,
+        )

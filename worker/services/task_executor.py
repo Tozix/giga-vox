@@ -1,0 +1,228 @@
+"""
+Чистый исполнитель транскрибации — переиспользуется и на slave, и в master-fallback.
+
+Не зависит от ARQ, WS, API. Принимает параметры задачи, возвращает результат.
+"""
+from __future__ import annotations
+
+import asyncio
+import os
+import platform
+from typing import Any, Callable, Coroutine, Dict, Optional
+
+def _auto_numba_jit_guard() -> None:
+    arch = platform.machine().lower()
+    if ("aarch64" in arch or "arm64" in arch) and os.environ.get("NUMBA_DISABLE_JIT") != "1":
+        os.environ["NUMBA_DISABLE_JIT"] = "1"
+
+_auto_numba_jit_guard()
+
+import torch
+
+from config.config import Config
+from logger import NestLogger
+from services.giga_am import AudioTranscriberGigaAM
+from services.speaker_diarization import SpeakerDiarizationService
+
+config = Config()
+logger = NestLogger(name="TaskExecutor", level=config.LOG_LEVEL, context="TaskExecutor")
+
+_transcribers: Dict[str, AudioTranscriberGigaAM] = {}
+_transcribers_lock = asyncio.Lock()
+_speaker_diarizer: Optional[SpeakerDiarizationService] = None
+_speaker_diarizer_lock = asyncio.Lock()
+
+
+def init_torch():
+    """Настроить torch threads (вызвать один раз при старте процесса)."""
+    if not torch.cuda.is_available():
+        n_cpu = os.cpu_count() or 4
+        cpu_threads = config.TORCH_NUM_THREADS if config.TORCH_NUM_THREADS > 0 else n_cpu
+        torch.set_num_threads(cpu_threads)
+        if hasattr(torch, "set_num_interop_threads") and config.TORCH_NUM_INTEROP_THREADS is not None:
+            torch.set_num_interop_threads(config.TORCH_NUM_INTEROP_THREADS)
+        logger.info(f"PyTorch CPU threads: intra_op={cpu_threads}, cpu_count={n_cpu}")
+
+
+async def _get_or_load_transcriber(model_type: str) -> AudioTranscriberGigaAM:
+    async with _transcribers_lock:
+        if model_type in _transcribers:
+            return _transcribers[model_type]
+        loop = asyncio.get_event_loop()
+        t = await loop.run_in_executor(None, lambda: AudioTranscriberGigaAM(config, model_type=model_type))
+        _transcribers[model_type] = t
+        logger.info(f"Модель {model_type} загружена и кэширована")
+        return t
+
+
+async def _get_or_load_diarizer() -> SpeakerDiarizationService:
+    global _speaker_diarizer
+    async with _speaker_diarizer_lock:
+        if _speaker_diarizer is not None:
+            return _speaker_diarizer
+        loop = asyncio.get_event_loop()
+        d = await loop.run_in_executor(None, SpeakerDiarizationService, config)
+        _speaker_diarizer = d
+        logger.info("Сервис диаризации senko загружен")
+        return d
+
+
+async def preload_models():
+    """Предзагрузить модели из PRELOAD_MODELS."""
+    for m in Config.parse_preload_models():
+        if m in config.ASR_MODELS:
+            await _get_or_load_transcriber(m)
+        else:
+            logger.warn(f"PRELOAD_MODELS: {m} не в ASR_MODELS, пропуск")
+
+
+async def close_models():
+    async with _transcribers_lock:
+        for t in _transcribers.values():
+            try:
+                t.close()
+            except Exception:
+                pass
+        _transcribers.clear()
+    global _speaker_diarizer
+    async with _speaker_diarizer_lock:
+        _speaker_diarizer = None
+
+
+async def execute_transcription(
+    file_path: Optional[str] = None,
+    audio_url: Optional[str] = None,
+    punctuation_mode: str = "basic",
+    model: Optional[str] = None,
+    diarization_enabled: bool = False,
+    speaker_mode: str = "fixed_2",
+    num_speakers: Optional[int] = None,
+    max_speakers: Optional[int] = None,
+    progress_callback: Optional[Callable[[float, str], Coroutine]] = None,
+) -> Dict[str, Any]:
+    """
+    Выполнить транскрибацию и вернуть результат.
+
+    Returns dict:
+        transcript_text, text_length, processing_time, duration_seconds,
+        extended_result (raw_text, normalized_text, speaker_text, segments, variants, diarization)
+    """
+    model_type = model or config.MODEL_TYPE
+    if model_type not in config.ASR_MODELS:
+        raise ValueError(f"Недопустимая модель: {model_type}")
+
+    transcriber = await _get_or_load_transcriber(model_type)
+
+    local_file_path = file_path
+    temp_file_created = False
+
+    if audio_url and not file_path:
+        local_file_path = await transcriber.download_audio(audio_url)
+        temp_file_created = True
+
+    if not local_file_path:
+        raise ValueError("Не указан ни файл, ни URL")
+
+    try:
+        if progress_callback:
+            await progress_callback(5.0, "loading_audio")
+
+        diarization_enabled = bool(diarization_enabled)
+        speaker_mode = speaker_mode if speaker_mode in ("fixed_2", "auto") else "fixed_2"
+        num_speakers = num_speakers if num_speakers and num_speakers > 0 else (2 if speaker_mode == "fixed_2" else None)
+        max_speakers = max_speakers if max_speakers and max_speakers > 0 else config.DIARIZATION_MAX_SPEAKERS
+
+        diarization_segments = []
+        assigned_segments = []
+        diarization_fallback_reason: Optional[str] = None
+        result = None
+        raw_text = ""
+        normalized_text = ""
+        asr_segments = []
+
+        if diarization_enabled:
+            try:
+                if progress_callback:
+                    await progress_callback(10.0, "diarization")
+                diarizer = await _get_or_load_diarizer()
+                diarization_segments = diarizer.diarize(
+                    local_file_path,
+                    speaker_mode=speaker_mode,
+                    num_speakers=num_speakers,
+                    max_speakers=max_speakers,
+                )
+                if progress_callback:
+                    await progress_callback(40.0, "transcribing")
+                if diarization_segments:
+                    result = await transcriber.transcribe_by_time_segments(
+                        local_file_path, diarization_segments, punctuation_mode=punctuation_mode,
+                    )
+                else:
+                    result = await transcriber.transcribe(local_file_path, punctuation_mode=punctuation_mode)
+
+                raw_text = result.get("raw_text", "")
+                normalized_text = result.get("transcriptText", "")
+                asr_segments = result.get("segments", [])
+                assigned_segments = diarizer.assign_speakers_to_asr_segments(asr_segments, diarization_segments)
+                output_variants = diarizer.build_output_variants(
+                    assigned_segments=assigned_segments,
+                    raw_text=raw_text,
+                    normalized_text=normalized_text,
+                )
+            except Exception as diarization_error:
+                diarization_fallback_reason = f"senko error={diarization_error!s}"
+                logger.warn(f"Diarization fallback: {diarization_fallback_reason}")
+                result = await transcriber.transcribe(local_file_path, punctuation_mode=punctuation_mode)
+                raw_text = result.get("raw_text", "")
+                normalized_text = result.get("transcriptText", "")
+                asr_segments = result.get("segments", [])
+                output_variants = SpeakerDiarizationService.build_output_variants_fallback(
+                    asr_segments, raw_text, normalized_text,
+                )
+        else:
+            if progress_callback:
+                await progress_callback(20.0, "transcribing")
+            result = await transcriber.transcribe(local_file_path, punctuation_mode=punctuation_mode)
+            raw_text = result.get("raw_text", "")
+            normalized_text = result.get("transcriptText", "")
+            asr_segments = result.get("segments", [])
+            output_variants = SpeakerDiarizationService.build_output_variants_fallback(
+                asr_segments, raw_text, normalized_text,
+            )
+
+        if progress_callback:
+            await progress_callback(95.0, "saving_result")
+
+        extended_result = {
+            "raw_text": raw_text,
+            "normalized_text": normalized_text,
+            "speaker_text": output_variants.get("speaker_text", ""),
+            "speaker_text_with_timestamps": output_variants.get("speaker_text_with_timestamps", ""),
+            "segments": output_variants.get("segments", []),
+            "variants": output_variants.get("variants", {}),
+            "diarization": {
+                "enabled": diarization_enabled,
+                "backend": "senko" if diarization_enabled else None,
+                "pipeline": "diarization_first" if diarization_enabled and not diarization_fallback_reason else "asr_first",
+                "mode": speaker_mode,
+                "num_speakers": num_speakers,
+                "max_speakers": max_speakers,
+                "diarization_segments_count": len(diarization_segments),
+                "assigned_segments_count": len(assigned_segments),
+                "fallback_reason": diarization_fallback_reason,
+            },
+        }
+
+        return {
+            "transcript_text": normalized_text,
+            "text_length": (result or {}).get("textLength", 0),
+            "processing_time": (result or {}).get("processing_time", 0.0),
+            "duration_seconds": (result or {}).get("duration_seconds"),
+            "extended_result": extended_result,
+        }
+    finally:
+        if temp_file_created and local_file_path and os.path.exists(local_file_path):
+            try:
+                os.remove(local_file_path)
+            except Exception:
+                pass

@@ -1,0 +1,42 @@
+services:
+  master:
+    build:
+      context: ./backend-nestjs
+      dockerfile: Dockerfile
+    ports:
+      - "3000:3000"
+    environment:
+      - PORT=3000
+      - DATABASE_URL=postgresql://user:password@db:5432/gigavox?schema=public
+      - NODE_TOKEN=secret_node_token
+      - JWT_SECRET=secret_jwt_key
+      - ADMIN_USERNAME=admin
+      - ADMIN_PASSWORD=admin
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - gigavox_net
+
+  db:
+    image: postgres:15-alpine
+    environment:
+      - POSTGRES_USER=user
+      - POSTGRES_PASSWORD=password
+      - POSTGRES_DB=gigavox
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U user -d gigavox"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - gigavox_net
+
+networks:
+  gigavox_net:
+    driver: bridge
+
+volumes:
+  postgres_data:

@@ -1,0 +1,596 @@
+import asyncio
+import os
+import tempfile
+import time
+import warnings
+from contextlib import contextmanager
+from typing import List, Tuple, Optional
+from logger import NestLogger
+import aiohttp
+import gigaam
+import torch
+from pydub import AudioSegment
+from silero_vad import load_silero_vad, get_speech_timestamps
+import gc
+from services.punctuation_restorer import PunctuationRestorer
+
+class AudioTranscriberGigaAM:
+    def __init__(self, config, model_type: str):
+        self._configure_warnings()
+        self.config = config
+        self.model_type = model_type
+        self.is_e2e = "e2e" in model_type
+        self.logger = NestLogger(
+            name="GigaAMTranscriber",
+            level=config.LOG_LEVEL,
+            context="AudioTranscriber"
+        )
+        # Загрузка модели с подавлением предупреждений
+        with self._suppress_torch_warnings():
+            self.model = gigaam.load_model(
+                model_type,
+                fp16_encoder=config.USE_FP16,
+                download_root=config.MODEL_PATH
+            )
+            
+            # Инициализация VAD. При проблемах с ONNX автоматически откатываемся на PyTorch-версию.
+            use_vad_onnx = getattr(config, "USE_VAD_ONNX", True)
+            try:
+                self.vad_model = load_silero_vad(
+                    onnx=use_vad_onnx,
+                    opset_version=16
+                )
+                self.logger.info(f"VAD инициализирован (onnx={use_vad_onnx})")
+            except Exception as vad_exc:
+                if use_vad_onnx:
+                    self.logger.warn(
+                        f"Не удалось загрузить VAD через ONNX: {vad_exc}. "
+                        "Переходим на PyTorch VAD."
+                    )
+                    self.vad_model = load_silero_vad(onnx=False)
+                else:
+                    raise
+            if hasattr(self.vad_model, "to"):
+                self.vad_model.to('cpu') # Воркеры будут забирать основную нагрузку на CPU
+            
+        self.sample_rate = 16000
+      
+
+        # Параметры сегментации
+        self.min_silence_len = int(config.MIN_SILENCE_LEN)
+        self.min_segment_len = 500  # Минимальная длина сегмента
+        self.silence_thresh = int(config.SILENCE_THRESH)
+        self.max_segment_len = int(config.MAX_SEGMENT_LEN)
+        self.vad_merge_gap_ms = int(getattr(config, "VAD_MERGE_GAP_MS", 500))
+        self.max_retries = 3  # Максимальное количество попыток ресегментации
+        self.max_concurrent_tasks = max(1, int(config.CONCURRENT_TASKS))
+
+        # Флаг для разделения сегментов
+        self.segment_delimiter = " " if getattr(
+            config, 'USE_SEGMENT_DELIMITERS', False) else " "
+        
+        # Инициализация сервиса восстановления пунктуации (для e2e-моделей не нужен — пунктуация из коробки)
+        self.use_punctuation_restoration = (
+            getattr(config, 'USE_PUNCTUATION_RESTORATION', True) and not self.is_e2e
+        )
+        self.punctuation_restorer = None
+        if self.use_punctuation_restoration:
+            try:
+                self.punctuation_restorer = PunctuationRestorer(config)
+                self.logger.info("Сервис восстановления пунктуации инициализирован")
+            except Exception as e:
+                self.logger.warn(
+                    f"Не удалось инициализировать сервис пунктуации: {e}. "
+                    "Пунктуация будет восстанавливаться базовыми правилами."
+                )
+
+    @staticmethod
+    def _configure_warnings():
+        """Глобальная настройка фильтров предупреждений"""
+        warnings.filterwarnings(
+            "ignore", category=UserWarning, module="gigaam")
+        warnings.filterwarnings(
+            "ignore", category=FutureWarning, module="torch")
+        warnings.simplefilter(action='ignore', category=FutureWarning)
+
+    @contextmanager
+    def _suppress_torch_warnings(self):
+        """Контекстный менеджер для подавления предупреждений Torch"""
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore", category=UserWarning, module="torch")
+            warnings.filterwarnings(
+                "ignore", category=UserWarning, module="gigaam")
+            yield
+
+    async def download_audio(self, url: str) -> str:
+        """Асинхронная загрузка аудиофайла"""
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url) as response:
+                response.raise_for_status()
+                with tempfile.NamedTemporaryFile(delete=False, suffix=".mp3") as f:
+                    f.write(await response.read())
+                    return f.name
+
+    async def _convert_to_wav(self, input_path: str, output_path: str):
+        """Конвертация в WAV формат с помощью ffmpeg"""
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-i", input_path,
+            "-ar", str(self.sample_rate),
+            "-ac", "1",
+            "-loglevel", "error",
+            output_path
+        ]
+
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stderr=asyncio.subprocess.PIPE
+        )
+
+        _, stderr = await proc.communicate()
+        if proc.returncode != 0:
+            error_msg = stderr.decode().strip()
+            raise Exception(f"Ошибка конвертации FFmpeg: {error_msg}")
+
+    def _merge_neighbor_chunks(self, chunks: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
+        """Склеивает соседние короткие сегменты, уменьшая число вызовов модели."""
+        if not chunks:
+            return []
+
+        merged: List[Tuple[int, int]] = []
+        current_start, current_end = chunks[0]
+
+        for next_start, next_end in chunks[1:]:
+            gap = next_start - current_end
+            merged_len = next_end - current_start
+            if gap <= self.vad_merge_gap_ms and merged_len <= self.max_segment_len:
+                current_end = next_end
+                continue
+
+            merged.append((current_start, current_end))
+            current_start, current_end = next_start, next_end
+
+        merged.append((current_start, current_end))
+        return merged
+
+    def _safe_split_audio(self, audio: AudioSegment, threshold: float = 0.5) -> List[Tuple[int, int]]:
+        """Разбивка аудио с использованием Silero VAD для максимальной точности"""
+        chunks = []
+        
+        # Получаем numpy array напрямую из pydub
+        samples = torch.tensor(
+            audio.get_array_of_samples(), dtype=torch.float32
+        )
+        
+        # Нормализация для VAD (требуется float32 от -1.0 до 1.0)
+        # Если аудио стерео - берем только один канал (обычно pydub конвертирует в моно при загрузке)
+        if audio.channels > 1:
+            samples = samples.view(-1, audio.channels)[:, 0]
+            
+        samples = samples / (1 << (8 * audio.sample_width - 1))
+        
+        # Получаем тайминг речевых отрезков в семплах
+        speech_timestamps = get_speech_timestamps(
+            samples,
+            self.vad_model,
+            threshold=threshold,
+            sampling_rate=self.sample_rate,
+            min_speech_duration_ms=self.min_segment_len,
+            # min_silence_duration_ms=self.min_silence_len, Возвращать паузы длиннее этого параметра
+            min_silence_duration_ms=self.min_silence_len,
+            window_size_samples=512, # размер окна для VAD
+        )
+        
+        # Преобразуем семплы в миллисекунды для pydub
+        for ts in speech_timestamps:
+            start_ms = int(ts['start'] / self.sample_rate * 1000)
+            end_ms = int(ts['end'] / self.sample_rate * 1000)
+            
+            # Проверяем, если кусок слишком длинный для GigaAM - попытаемся разбить
+            current = start_ms
+            while current < end_ms:
+                chunk_end = min(current + self.max_segment_len, end_ms)
+                chunks.append((current, chunk_end))
+                current = chunk_end
+
+        return self._merge_neighbor_chunks(chunks)
+    
+    async def _adaptive_split_audio(self, audio: AudioSegment) -> List[Tuple[int, int]]:
+        """Сегментация с регулировкой чувствительности (threshold) VAD"""
+        loop = asyncio.get_event_loop()
+        vad_threshold = 0.5 # Оптимальный порог для VAD по умолчанию
+        retries = 0
+
+        while retries < self.max_retries:
+            try:
+                chunks = await loop.run_in_executor(
+                    None,
+                    self._safe_split_audio,
+                    audio,
+                    vad_threshold
+                )
+                
+                # Если VAD ничего не нашел (возможно тихая речь), уменьшаем порог
+                if not chunks:
+                    if retries == self.max_retries - 1:
+                        # В крайнем случае возвращаем весь файл целиком кусками
+                        self.logger.warn("VAD не нашел речь, разбиваем равномерно по длине.")
+                        total_ms = len(audio)
+                        return [(i, min(i + self.max_segment_len, total_ms)) for i in range(0, total_ms, self.max_segment_len)]
+                    raise ValueError("Не удалось найти речевые отрезки")
+
+                self.logger.debug(
+                    f"Успешная сегментация: "
+                    f"порог VAD={vad_threshold:.2f}, "
+                    f"сегментов={len(chunks)}"
+                )
+                return chunks
+            except Exception as e:
+                self.logger.warn(
+                    f"Ошибка сегментации (попытка {retries+1}/{self.max_retries}): {str(e)}")
+                if retries >= self.max_retries - 1:
+                    # Fallback: равномерная разбивка без VAD (совместимость Silero VAD с torch 2.8 и т.п.)
+                    self.logger.warn("Переход на равномерную сегментацию без VAD.")
+                    total_ms = len(audio)
+                    return [(i, min(i + self.max_segment_len, total_ms)) for i in range(0, total_ms, self.max_segment_len)]
+                vad_threshold -= 0.15
+                retries += 1
+
+        raise RuntimeError(
+            f"Не удалось разбить аудио после {self.max_retries} попыток")
+
+    async def _transcribe_segment(self, float_tensor: torch.Tensor) -> str:
+        """Транскрипция сегмента напрямую из тензора памяти, минуя файлы"""
+        try:
+            num_samples = float_tensor.shape[-1]
+            duration_ms = num_samples / self.sample_rate * 1000
+            
+            # Жесткая проверка длины
+            max_samples = self.sample_rate * self.max_segment_len / 1000  
+            if num_samples > max_samples:
+                raise ValueError(
+                    f"Длина сегмента ({num_samples/self.sample_rate:.2f}с) "
+                    f"превышает лимит модели  ({self.max_segment_len/1000}с)"
+                )
+                
+            # Проверка минимальной длины
+            if duration_ms < self.min_segment_len:
+                self.logger.warn(f"Слишком короткий сегмент: {duration_ms}ms")
+                return ""
+
+            # Транскрипция напрямую
+            loop = asyncio.get_event_loop()
+            
+            def _infer():
+                with self._suppress_torch_warnings():
+                    with torch.inference_mode():
+                        wav = float_tensor.to(self.model._device).to(self.model._dtype).unsqueeze(0)
+                        length = torch.full([1], wav.shape[-1], device=self.model._device)
+                        encoded, encoded_len = self.model.forward(wav, length)
+                        return self.model.decoding.decode(self.model.head, encoded, encoded_len)[0]
+            
+            result = await loop.run_in_executor(None, _infer)
+            return result.strip()
+
+        except Exception as e:
+            # Детальная диагностика
+            self.logger.error(f"Ошибка транскрипции из памяти: {str(e)}")
+            return ""
+
+    async def _process_segment(self, segment: AudioSegment, segment_num: int, total_segments: int) -> str:
+        """Обработка одного сегмента из памяти без сохранения на диск"""
+        start_time = time.monotonic()
+        duration = len(segment)
+        log_prefix = f"[Сегмент {segment_num}/{total_segments} | {duration}ms]"
+        text = ""
+
+        try:
+            self.logger.debug(f"{log_prefix} Начало обработки")
+
+            samples = torch.tensor(
+                segment.get_array_of_samples(), dtype=torch.float32
+            )
+            if segment.channels > 1:
+                samples = samples.view(-1, segment.channels)[:, 0]
+                
+            samples = samples / (1 << (8 * segment.sample_width - 1))
+
+            text = await self._transcribe_segment(samples)
+            del samples
+
+            processing_time = round(time.monotonic() - start_time, 2)
+            self.logger.debug(
+                f"{log_prefix} Успешно обработан за {processing_time}с\n"
+                f"- Результат: {text if text else '<пусто>'}"
+            )
+
+        except Exception as e:
+            error_time = round(time.monotonic() - start_time, 2)
+            self.logger.error(
+                f"{log_prefix} Ошибка через {error_time}с: {str(e)}",
+                exc_info=self.config.LOG_LEVEL == "DEBUG"
+            )
+
+        return text
+
+    async def transcribe(self, audio_path: str, punctuation_mode: str = "basic") -> dict:
+        """Основной метод транскрибации с детальным логированием"""
+        device = 'GPU' if torch.cuda.is_available() else 'CPU'
+        self.logger.info(f"Используемое устройство обработки: {device}")
+        start_time = time.monotonic()
+        result = {
+            "transcriptText": "",
+            "raw_text": "",
+            "textLength": 0,
+            "processing_time": 0.0,
+            "duration_seconds": 0.0,
+            "file_size": round(os.path.getsize(audio_path) / (1024 * 1024), 2),
+            "segments": [],
+        }
+
+        try:
+            # Конвертация в WAV
+            with tempfile.NamedTemporaryFile(suffix=".wav") as converted_file:
+                await self._convert_to_wav(audio_path, converted_file.name)
+
+                # Загрузка аудио
+                loop = asyncio.get_event_loop()
+                audio = await loop.run_in_executor(
+                    None,
+                    AudioSegment.from_file,
+                    converted_file.name
+                )
+
+                # Адаптивная сегментация
+                self.logger.info("Начало сегментации аудио...")
+                chunks = await self._adaptive_split_audio(audio)
+                self.logger.info(f"Успешно разбито на {len(chunks)} сегментов")
+
+                # Семафор для ограничения параллельных задач
+                semaphore = asyncio.Semaphore(self.max_concurrent_tasks)
+
+                async def process_with_semaphore(start: int, end: int, i: int):
+                    async with semaphore:
+                        segment = audio[start:end]
+                        return await self._process_segment(segment, i, len(chunks))
+
+                # Создаем и запускаем задачи с ограничением
+                tasks = []
+                for i, (start, end) in enumerate(chunks):
+                    tasks.append(process_with_semaphore(start, end, i + 1))
+
+                # Обрабатываем задачи параллельно, сохраняя порядок
+                texts = await asyncio.gather(*tasks)
+
+                # Сборка финального текста
+                asr_segments = []
+                text_parts = []
+                for idx, (start, end) in enumerate(chunks):
+                    seg_text = (texts[idx] or "").strip()
+                    if not seg_text:
+                        continue
+                    text_parts.append(seg_text)
+                    asr_segments.append(
+                        {
+                            "start": round(start / 1000.0, 3),
+                            "end": round(end / 1000.0, 3),
+                            "text": seg_text,
+                        }
+                    )
+
+                raw_text = self.segment_delimiter.join(text_parts).strip()
+                full_text = raw_text
+                
+                # Восстановление пунктуации (e2e-модели уже выводят пунктуацию — пропускаем)
+                if not self.is_e2e and punctuation_mode != "none" and full_text:
+                    try:
+                        if punctuation_mode == "basic" or punctuation_mode == "advanced":
+                            if self.punctuation_restorer:
+                                full_text = self.punctuation_restorer.restore_punctuation(full_text, mode=punctuation_mode)
+                                self.logger.debug(f"Пунктуация успешно восстановлена (режим: {punctuation_mode})")
+                            else:
+                                # Базовое восстановление пунктуации, если сервис не загружен
+                                full_text = self._basic_punctuation_restore(full_text)
+                        else:
+                            # Неизвестный режим, используем базовый
+                            if self.punctuation_restorer:
+                                full_text = self.punctuation_restorer.restore_punctuation(full_text, mode="basic")
+                            else:
+                                full_text = self._basic_punctuation_restore(full_text)
+                    except Exception as e:
+                        self.logger.warn(f"Ошибка при восстановлении пунктуации: {e}")
+                        # Продолжаем с исходным текстом
+                elif punctuation_mode == "none":
+                    self.logger.debug("Восстановление пунктуации отключено")
+
+                duration_seconds = round(len(audio) / 1000.0, 2)  # pydub: len() в миллисекундах
+                result.update({
+                    "transcriptText": full_text,
+                    "raw_text": raw_text,
+                    "textLength": len(full_text),
+                    "processing_time": round(time.monotonic() - start_time, 2),
+                    "duration_seconds": duration_seconds,
+                    "segments": asr_segments,
+                })
+
+                self.logger.info(
+                    f"Транскрибация завершена за {result['processing_time']}с\n"
+                    f"Общий текст: {full_text[:200]}{'...' if len(full_text) > 200 else ''}"
+                )
+
+        except Exception as e:
+            self.logger.error(f"Ошибка транскрибации: {str(e)}", exc_info=True)
+            raise
+
+        return result
+
+    async def transcribe_by_time_segments(
+        self,
+        audio_path: str,
+        time_segments: List[dict],
+        punctuation_mode: str = "basic",
+    ) -> dict:
+        """
+        Транскрибация по заранее заданным временным сегментам (в секундах).
+        Используется для diarization-first пайплайна: сначала роли, потом ASR.
+        """
+        device = 'GPU' if torch.cuda.is_available() else 'CPU'
+        self.logger.info(f"Используемое устройство обработки (segments): {device}")
+        start_time = time.monotonic()
+        result = {
+            "transcriptText": "",
+            "raw_text": "",
+            "textLength": 0,
+            "processing_time": 0.0,
+            "duration_seconds": 0.0,
+            "file_size": round(os.path.getsize(audio_path) / (1024 * 1024), 2),
+            "segments": [],
+        }
+
+        if not time_segments:
+            return result
+
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".wav") as converted_file:
+                await self._convert_to_wav(audio_path, converted_file.name)
+                loop = asyncio.get_event_loop()
+                audio = await loop.run_in_executor(
+                    None,
+                    AudioSegment.from_file,
+                    converted_file.name
+                )
+
+                total_duration_seconds = round(len(audio) / 1000.0, 2)
+                output_segments = []
+                raw_parts = []
+                normalized_parts = []
+
+                for i, seg in enumerate(sorted(time_segments, key=lambda x: x.get("start", 0.0)), start=1):
+                    start_sec = max(0.0, float(seg.get("start", 0.0)))
+                    end_sec = max(start_sec, float(seg.get("end", start_sec)))
+                    start_ms = int(start_sec * 1000)
+                    end_ms = int(end_sec * 1000)
+                    if end_ms <= start_ms:
+                        continue
+
+                    # Один speaker turn может быть длиннее лимита модели, разбиваем на подкусочки
+                    chunk_texts = []
+                    cur = start_ms
+                    while cur < end_ms:
+                        sub_end = min(cur + self.max_segment_len, end_ms)
+                        segment = audio[cur:sub_end]
+                        text = await self._process_segment(segment, i, len(time_segments))
+                        if text:
+                            chunk_texts.append(text.strip())
+                        cur = sub_end
+
+                    turn_raw = self.segment_delimiter.join(chunk_texts).strip()
+                    if not turn_raw:
+                        continue
+
+                    turn_text = turn_raw
+                    if not self.is_e2e and punctuation_mode != "none":
+                        try:
+                            if self.punctuation_restorer:
+                                turn_text = self.punctuation_restorer.restore_punctuation(
+                                    turn_text, mode=punctuation_mode if punctuation_mode in ("basic", "advanced") else "basic"
+                                )
+                            else:
+                                turn_text = self._basic_punctuation_restore(turn_text)
+                        except Exception as e:
+                            self.logger.warn(f"Ошибка пунктуации на сегменте [{start_sec:.2f}-{end_sec:.2f}]: {e}")
+
+                    output_segments.append(
+                        {
+                            "start": round(start_sec, 3),
+                            "end": round(end_sec, 3),
+                            "text": turn_text,
+                            "raw_text": turn_raw,
+                        }
+                    )
+                    raw_parts.append(turn_raw)
+                    normalized_parts.append(turn_text)
+
+                raw_text = self.segment_delimiter.join(raw_parts).strip()
+                normalized_text = self.segment_delimiter.join(normalized_parts).strip()
+
+                result.update(
+                    {
+                        "transcriptText": normalized_text,
+                        "raw_text": raw_text,
+                        "textLength": len(normalized_text),
+                        "processing_time": round(time.monotonic() - start_time, 2),
+                        "duration_seconds": total_duration_seconds,
+                        "segments": output_segments,
+                    }
+                )
+                self.logger.info(
+                    f"Segments-first транскрибация завершена за {result['processing_time']}с "
+                    f"(segments={len(output_segments)})"
+                )
+        except Exception as e:
+            self.logger.error(f"Ошибка segments-first транскрибации: {str(e)}", exc_info=True)
+            raise
+
+        return result
+
+    async def process(self, audio_input: str, punctuation_mode: str = "basic") -> dict:
+        """Универсальный метод обработки"""
+        if audio_input.startswith(("http://", "https://")):
+            local_path = await self.download_audio(audio_input)
+            try:
+                return await self.transcribe(local_path, punctuation_mode=punctuation_mode)
+            finally:
+                if os.path.exists(local_path):
+                    os.remove(local_path)
+        else:
+            return await self.transcribe(audio_input, punctuation_mode=punctuation_mode)
+        
+    def _basic_punctuation_restore(self, text: str) -> str:
+        """Базовое восстановление пунктуации без ML модели"""
+        if not text:
+            return text
+        
+        import re
+        # Убираем лишние пробелы
+        text = re.sub(r'\s+', ' ', text).strip()
+        
+        # Добавляем точки в конце предложений (по длинным паузам или ключевым словам)
+        # Добавляем запятые перед союзами
+        text = re.sub(r'\s+(и|а|но|однако|который|которая|которое|что|чтобы)\s+', 
+                     r', \1 ', text, flags=re.IGNORECASE)
+        
+        # Добавляем точку в конце, если её нет
+        if text and text[-1] not in '.!?':
+            text += '.'
+        
+        # Исправляем пробелы вокруг знаков препинания
+        text = re.sub(r'\s+([,.!?;:])', r'\1', text)
+        text = re.sub(r'([,.!?;:])([^\s])', r'\1 \2', text)
+        
+        return text.strip()
+    
+    def close(self):
+        """Корректная выгрузка модели и освобождение памяти"""
+        try:
+            if hasattr(self, 'model'):
+                del self.model  # Удаляем модель
+                self.model = None
+            if hasattr(self, 'vad_model'):
+                del self.vad_model
+                self.vad_model = None
+            if hasattr(self, 'punctuation_restorer') and self.punctuation_restorer:
+                self.punctuation_restorer.close()
+            # Проверяем доступность GPU напрямую
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            gc.collect()  # Принудительная сборка мусора
+            self.logger.info("Модель успешно выгружена из памяти")
+        except Exception as e:
+            self.logger.error(f"Ошибка при выгрузке модели: {str(e)}")
+
+    def __del__(self):
+        """Деструктор для гарантии выгрузки"""
+        self.close()
