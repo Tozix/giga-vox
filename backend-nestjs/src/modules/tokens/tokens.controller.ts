@@ -56,29 +56,6 @@ export class TokensController {
     status: 200,
     description: 'Пагинированный список токенов',
     type: TokensPaginateDto,
-    example: {
-      data: [
-        {
-          id: 1,
-          name: 'admin',
-          token: 'admin_abc123def456',
-          is_active: true,
-          created_at: '2024-01-01T10:00Z',
-          user_id: 1,
-          created_by: 1
-        },
-        {
-          id: 2,
-          name: 'development',
-          token: 'dev_xyz789uvw012',
-          is_active: true,
-          created_at: '2024-01-01T10:05:00Z',
-          user_id: 1,
-          created_by: 1
-        }
-      ],
-      total: 2
-    }
   })
   async findAll(@Query() filters: FiltersDto): Promise<TokensPaginateDto> {
     const result = await this.tokensService.findAll(filters);
@@ -104,15 +81,6 @@ export class TokensController {
     status: 201,
     description: 'Токен успешно создан',
     type: TokenResponseDto,
-    example: {
-      id: 3,
-      name: 'new_token',
-      token: 'token_abc123xyz789',
-      is_active: true,
-      created_at: '2024-01-01T10:00:00Z',
-      user_id: 1,
-      created_by: 1
-    }
   })
   async create(@Body() dto: CreateTokenDto): Promise<TokenResponseDto> {
     const token = await this.tokensService.create(dto);
@@ -133,15 +101,6 @@ export class TokensController {
     status: 200,
     description: 'Информация о токене',
     type: TokenResponseDto,
-    example: {
-      id: 1,
-      name: 'admin',
-      token: 'admin_abc123def456',
-      is_active: true,
-      created_at: '2024-01-01T10:00:00Z',
-      user_id: 1,
-      created_by: 1
-    }
   })
   async findOne(@Param('id') id: string): Promise<TokenResponseDto> {
     const token = await this.tokensService.findOne(+id);
@@ -163,15 +122,6 @@ export class TokensController {
     status: 200,
     description: 'Токен успешно обновлен',
     type: TokenResponseDto,
-    example: {
-      id: 1,
-      name: 'updated_admin',
-      token: 'admin_abc123def456',
-      is_active: false,
-      created_at: '2024-01-01T10:00:00Z',
-      user_id: 1,
-      created_by: 1
-    }
   })
   async update(
     @Param('id') id: string,
@@ -213,31 +163,6 @@ export class TokensController {
   @ApiResponse({
     status: 200,
     description: 'Статистика использования токена за последние 30 дней',
-    example: {
-      token_id: 1,
-      period_start: '2024-01-01T00:00:00Z',
-      period_end: '2024-01-31T23:59:59Z',
-      total_requests: 1500,
-      daily_statistics: [
-        {
-          date: '2024-01-01',
-          requests: 50,
-          audio_minutes: 120,
-          text_characters: 15000
-        },
-        {
-          date: '2024-01-02',
-          requests: 75,
-          audio_minutes: 180,
-          text_characters: 22500
-        }
-      ],
-      monthly_average: {
-        requests_per_day: 50,
-        audio_minutes_per_day: 120,
-        text_characters_per_day: 15000
-      }
-    }
   })
   async getStatistics(@Param('id') id: string) {
     return this.tokensService.getStatistics(+id);
