@@ -58,4 +58,16 @@ export class AuthService {
       access_token: this.jwtService.sign(payload),
     };
   }
+
+  /**
+   * Проверяет JWT токен и возвращает payload или null
+   */
+  async validateToken(token: string): Promise<Record<string, unknown> | null> {
+    try {
+      const payload = this.jwtService.verify<Record<string, unknown>>(token);
+      return payload ?? null;
+    } catch {
+      return null;
+    }
+  }
 }

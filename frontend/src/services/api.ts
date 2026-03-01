@@ -62,7 +62,6 @@ class ApiService {
   async getTokens(): Promise<ApiToken[]> {
     const res = await this.api.get<TokensPaginateResponse>('/api/v1/admin/tokens')
     return res.data.data ?? []
-  }
 
   async getToken(id: number): Promise<ApiToken> {
     const res = await this.api.get<ApiToken>(`/api/v1/admin/tokens/${id}`)
