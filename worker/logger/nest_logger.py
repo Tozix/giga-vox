@@ -152,7 +152,14 @@ class NestFormatter(logging.Formatter):
         super().__init__()
     
     def format(self, record: logging.LogRecord) -> str:
-        """Форматирование записи лога"""
+        """Форматирование записи лога (устойчиво к вызову при shutdown интерпретатора)."""
+        try:
+            return self._format_impl(record)
+        except Exception:
+            return getattr(record, "msg", str(record)) or ""
+
+    def _format_impl(self, record: logging.LogRecord) -> str:
+        """Внутренняя реализация форматирования."""
         # Получаем контекст из extra или используем имя логгера
         context = getattr(record, 'nest_context', None)
         if not context:
@@ -166,10 +173,13 @@ class NestFormatter(logging.Formatter):
         
         level = getattr(record, 'nest_level', record.levelname)
         
-        # Формируем временную метку
+        # Формируем временную метку (при shutdown sys.meta_path может быть None — не вызывать datetime)
         if self.show_timestamp:
-            timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
-            time_str = f"{Fore.WHITE}{Style.DIM}{timestamp}{Style.RESET_ALL}"
+            try:
+                timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
+            except (ImportError, AttributeError):
+                timestamp = ""
+            time_str = f"{Fore.WHITE}{Style.DIM}{timestamp}{Style.RESET_ALL}" if timestamp else ""
         else:
             time_str = ""
         

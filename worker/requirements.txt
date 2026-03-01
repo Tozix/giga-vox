@@ -1,33 +1,30 @@
-# Для Docker используется requirements/base.txt + requirements/diarization.txt и CPU-torch.
 # Локальная разработка: pip install -r requirements.txt
-fastapi
-uvicorn
-# gigaam — устанавливается из git: pip install git+https://github.com/salute-developers/GigaAM.git
-pydub
-ffmpeg-python
-python-multipart
-requests
-python-dotenv
-colorama
-# GigaAM из git требует torch>=2.5,<2.9
+# Системная зависимость: ffmpeg (apt install ffmpeg)
+
+# GigaAM ASR (из git, требует torch>=2.5,<2.9)
+git+https://github.com/salute-developers/GigaAM.git
 torch>=2.5,<2.9
 torchaudio>=2.5,<2.9
-transformers
-aiohttp
-sqlalchemy
-psycopg2-binary
-alembic
-python-jose[cryptography]
-passlib[bcrypt]
-silero-vad>=6.0.0
-# Для GigaAM из git (v3) нужны onnx/onnxruntime из их pyproject.toml; при USE_VAD_ONNX=False старый onnxruntime не используется
 onnx>=1.19,<1.20
 onnxruntime>=1.23,<1.24
-arq
-redis
-python-socketio[asyncio_client]
-psutil
-pytest
-pytest-asyncio
-git+https://github.com/narcotic-sh/senko.git
+silero-vad>=6.0.0
+
+# Обработка аудио
+pydub
+aiohttp
 librosa
+
+# Пунктуация ML (опционально, для USE_ML_PUNCTUATION=True)
+transformers
+
+# Speaker diarization (senko)
+git+https://github.com/narcotic-sh/senko.git
+
+# Socket.IO клиент (подключение к Master)
+python-socketio[asyncio_client]
+pydantic
+
+# Утилиты
+psutil
+python-dotenv
+colorama

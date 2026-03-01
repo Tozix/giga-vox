@@ -1,130 +1,163 @@
-// Auth types
+// Auth
 export interface LoginRequest {
-  username: string;
-  password: string;
+  username: string
+  password: string
 }
 
 export interface LoginResponse {
-  access_token: string;
-  token_type: string;
-  expires_in: number;
+  access_token: string
 }
 
-export interface VerifyResponse {
-  valid: boolean;
-  username?: string;
+export interface ProfileResponse {
+  username: string
+  type: string
+  tokenId: number
 }
 
-// Token types
+// Tokens
 export interface ApiToken {
-  id: number;
-  token: string;
-  name: string;
-  is_active: boolean;
-  created_at: string;
-  updated_at: string;
+  id: number
+  token: string
+  name: string | null
+  isActive: boolean
+  createdAt: string
+  updatedAt: string
 }
 
 export interface CreateTokenRequest {
-  name: string;
+  name: string
 }
 
 export interface UpdateTokenRequest {
-  name?: string;
-  is_active?: boolean;
+  name?: string
+  isActive?: boolean
 }
 
-// Transcription types
-export type AsrModel =
-  | "v2_ctc"
-  | "v2_rnnt"
-  | "v3_ctc"
-  | "v3_rnnt"
-  | "v3_e2e_ctc"
-  | "v3_e2e_rnnt";
+export interface TokensPaginateResponse {
+  data: ApiToken[]
+  total: number
+}
 
-export const E2E_MODELS: AsrModel[] = ["v3_e2e_ctc", "v3_e2e_rnnt"];
+// Tasks
+export type TaskStatus = 'PENDING' | 'PROCESSING' | 'COMPLETED' | 'FAILED'
+
+export type AsrModel =
+  | 'v2_ctc'
+  | 'v2_rnnt'
+  | 'v3_ctc'
+  | 'v3_rnnt'
+  | 'v3_e2e_ctc'
+  | 'v3_e2e_rnnt'
+
+export const E2E_MODELS: AsrModel[] = ['v3_e2e_ctc', 'v3_e2e_rnnt']
 
 export function isE2EModel(model: AsrModel | undefined): boolean {
-  return model !== undefined && E2E_MODELS.includes(model);
+  return model !== undefined && E2E_MODELS.includes(model)
 }
 
-export interface TranscriptionTask {
-  task_id: string;
-  status: "pending" | "processing" | "completed" | "failed";
-  created_at: string;
-  started_at: string | null;
-  completed_at: string | null;
-  transcript_text: string | null;
-  text_length: number | null;
-  processing_time: number | null;
-  error_message: string | null;
-  duration_seconds: number | null;
-  file_size: number | null;
+export interface CreateTaskRequest {
+  audioUrl?: string
+  model?: string
+  punctuationMode?: string
+  diarizationEnabled?: boolean
+  speakerMode?: string
+  numSpeakers?: number
+  maxSpeakers?: number
 }
 
-export interface TranscribeFileResponse {
-  task_id: string;
-  status: string;
-  message: string;
-  model?: string;
+export interface TaskResponse {
+  taskId: string
+  status: TaskStatus
+  transcriptText?: string | null
+  createdAt: string
+  completedAt?: string | null
+  progressPct?: number | null
+  errorMessage?: string | null
+  audioUrl?: string | null
+  filePath?: string | null
+  fileSize?: number | null
+  durationSeconds?: number | null
+  processingTime?: number | null
+  textLength?: number | null
+  taskParams?: CreateTaskRequest | null
+  extendedResult?: ExtendedResult | null
 }
 
-export interface TranscribeUrlRequest {
-  audio_url: string;
-  punctuation_mode?: "none" | "basic" | "advanced";
-  model?: AsrModel;
+export interface TasksPaginateResponse {
+  data: TaskResponse[]
+  total: number
 }
 
-export type PunctuationMode = "none" | "basic" | "advanced";
-
-export interface TranscribeUrlResponse {
-  task_id: string;
-  status: string;
-  message: string;
-  model?: string;
+export interface TaskStatsResponse {
+  total: number
+  completed: number
+  failed: number
+  pending: number
 }
 
-// Statistics types
+// Statistics
 export interface DailyStatistics {
-  date: string;
-  requests: number;
-  audio_minutes: number;
-  text_characters: number;
+  date: string
+  requests: number
+  audio_minutes: number
+  text_characters: number
 }
 
 export interface TokenStatistics {
-  total_requests: number;
-  total_audio_minutes: number;
-  total_text_characters: number;
-  total_tasks: number;
-  completed_tasks: number;
-  daily_statistics: DailyStatistics[];
+  total_requests: number
+  total_audio_minutes: number
+  total_text_characters: number
+  total_tasks: number
+  completed_tasks: number
+  daily_statistics: DailyStatistics[]
 }
 
-// Workers types
+// Workers
 export interface WorkerNode {
-  id: number;
-  nodeId: string;
-  status: "ONLINE" | "OFFLINE" | "DRAINING";
-  capacityCpu: number | null;
-  capacityMemMb: number | null;
-  maxQueue: number;
-  activeJobs: number;
-  lastSeenAt: string;
-  version: string | null;
+  id: number
+  nodeId: string
+  status: 'ONLINE' | 'OFFLINE' | 'DRAINING'
+  capacityCpu: number | null
+  capacityMemMb: number | null
+  maxQueue: number
+  activeJobs: number
+  lastSeenAt: string
+  version: string | null
+  isMaster: boolean
+  registeredAt: string
 }
 
-// Health types
-export interface HealthResponse {
-  status: string;
-  scheduler_running: boolean;
-  online_slaves: number;
-  slave_ids: string[];
+export interface WorkersPaginateResponse {
+  data: WorkerNode[]
+  total: number
 }
 
-// API Response types
-export interface ApiResponse<T> {
-  data?: T;
-  error?: string;
+export type PunctuationMode = 'none' | 'basic' | 'pro'
+
+// Diarization segment
+export interface DiarizationSegment {
+  start: number
+  end: number
+  speaker: string
+  text: string | null
+}
+
+// Extended result with diarization data
+export interface ExtendedResult {
+  raw_text: string
+  normalized_text: string
+  speaker_text: string
+  speaker_text_with_timestamps: string
+  segments: DiarizationSegment[]
+  diarization: {
+    enabled: boolean
+    backend: string | null
+    pipeline: string
+    mode: string
+    num_speakers: number | null
+    max_speakers: number | null
+    diarization_segments_count: number
+    assigned_segments_count: number
+    fallback_reason: string | null
+  }
 }

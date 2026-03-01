@@ -39,76 +39,95 @@ Giga-Vox — это распределенная система транскри
 
 ## Установка и запуск
 
-Проект предоставляет удобные bash-скрипты для быстрого старта.
-
-### 1. Локальная разработка
-
-Для запуска всего проекта в режиме разработки выполните:
+### 1. Локальная разработка (Master + Frontend)
 
 ```bash
 ./local-run.sh
 ```
 
-Этот скрипт параллельно запустит:
+Скрипт параллельно запустит:
 
-- NestJS API на `http://localhost:3000` (документация Swagger доступна по адресу
+- NestJS API на `http://localhost:3000` (документация Swagger:
   `http://localhost:3000/docs`)
 - React/Vite фронтенд на `http://localhost:5173`
 
-_Примечание: убедитесь, что вы предварительно настроили `.env` файлы в папках
-`backend-nestjs` и `frontend`, а также выполнили `npm install` и подняли
-локальную БД._
+_Убедитесь, что вы предварительно настроили `.env` файлы в папках `backend` и
+`frontend`, а также выполнили `npm install` и подняли локальную БД._
 
-### 2. Запуск Master Node через Docker (Среда Production)
+### 2. Локальная разработка (Master + Frontend + Worker)
 
-Чтобы развернуть Мастер-ноду и базу данных через `docker-compose`, используйте:
+Чтобы запустить весь стек (включая воркер) одной командой:
+
+```bash
+./local-run.sh --worker
+```
+
+### 3. Локальный запуск Worker Node (venv)
+
+Для тестирования воркера без Docker (из корня проекта):
+
+```bash
+cp worker/.env.example worker/.env   # отредактируйте переменные
+./run-worker.sh
+```
+
+Скрипт автоматически:
+
+- Создаст Python venv (`.venv`) при первом запуске
+- Установит зависимости из `requirements.txt`
+- Загрузит переменные из `.env`
+- Запустит `main.py`
+
+Необходимые переменные окружения (`worker/.env`):
+
+| Переменная      | Описание                                           | По умолчанию            |
+| --------------- | -------------------------------------------------- | ----------------------- |
+| `MASTER_WS_URL` | URL мастер-ноды для WebSocket подключения          | `http://localhost:3000` |
+| `NODE_TOKEN`    | Секретный токен авторизации (совпадает с бэкендом) | `change_me_node_secret` |
+| `NODE_ID`       | Уникальный идентификатор воркера                   | auto-generated          |
+| `LOG_LEVEL`     | Уровень логирования                                | `INFO`                  |
+
+**Тест транскрибации без Master (диаризация и ASR):** из каталога `worker` в активированном venv:
+
+```bash
+python scripts/run_transcription_test.py /path/to/audio.wav --diarization --num-speakers 2
+python scripts/run_transcription_test.py /path/to/audio.mp3 --no-diarization
+```
+
+Скрипт выводит результат диаризации и предупреждение, если обнаружен один спикер вместо двух. **Похожие голоса / разное качество:** в `worker/.env` задайте `DIARIZATION_MER_COS=0.95` или `0.98` и/или `DIARIZATION_ACCURATE=true`. Если на одном файле 2 спикера, на другом 1 (при тех же настройках) — поднимите `DIARIZATION_MER_COS=0.98` (см. [senko FAQ](https://github.com/narcotic-sh/senko#known-limitations)).
+
+### 4. Запуск Master Node через Docker (Production)
 
 ```bash
 ./deploy-master.sh
 ```
 
-Скрипт поднимет контейнеры `master` и `db` на базе файла `docker-compose.yml`.
+Поднимет контейнеры `master` и `db` через `docker-compose.yml`.
 
-### 3. Запуск Worker Node через Docker
-
-Для разворачивания вычислительных воркеров (по умолчанию они смотрят на порт
-`3000` мастер-ноды локально, но вы можете изменить переданные переменные в
-`docker-compose.worker.yml`), выполните:
+### 5. Запуск Worker Node через Docker
 
 ```bash
 ./deploy-worker.sh
 ```
 
-Вы можете скопировать файлы `docker-compose.worker.yml`, `worker/` и скрипт
-`deploy-worker.sh` на любую другую машину, чтобы масштабировать кластер.
+Можно скопировать `docker-compose.worker.yml`, `worker/` и `deploy-worker.sh` на
+любую машину для масштабирования кластера.
 
 ## Конфигурация
 
-### Конфигурация Master Node (`backend-nestjs/.env`)
+### Master Node (`backend/.env`)
 
-В папке `backend-nestjs/` нужно создать файл `.env`. Основные переменные:
+- `DATABASE_URL` — ссылка на PostgreSQL
+- `PORT` — порт API (по умолчанию `3000`)
+- `JWT_SECRET` — секрет для JWT-токенов
+- `NODE_TOKEN` — токен авторизации воркеров
+- `ADMIN_USERNAME`, `ADMIN_PASSWORD` — данные локального администратора
 
-- `DATABASE_URL` — ссылка на PostgreSQL (Напр:
-  `postgresql://user:password@localhost:5432/gigavox?schema=public`)
-- `PORT` — Порт (По умолчанию `3000`)
-- `JWT_SECRET` — Секрет для генерации JWT-токенов
-- `NODE_TOKEN` — Секретный токен для авторизации воркеров при подключении по
-  WebSockets
-- `ADMIN_USERNAME`, `ADMIN_PASSWORD` — Данные локального администратора
+### Frontend (`frontend/.env`)
 
-### Конфигурация Worker Node (`worker/.env` или `docker-compose.worker.yml`)
-
-В Docker Compose воркера необходимо указать:
-
-- `MASTER_WS_URL` — URL для WebSocket подключения (напр.
-  `ws://IP_МАСТЕР_НОДЫ:3000`)
-- `NODE_TOKEN` — Тот же самый токен, что указан в бэкенде.
-- `NODE_ID` — Уникальный идентификатор вашей ноды (Напр: `worker-gpu-1`)
-- `LOG_LEVEL` — Уровень логирования
+- `VITE_API_URL` — URL бэкенд API (по умолчанию `http://localhost:3000`)
+- `VITE_APP_TITLE` — название приложения
 
 ## API Документация
 
-Вся документация по API генерируется автоматически через Swagger. После запуска
-Master Node вы можете открыть `http://localhost:3000/docs`, чтобы увидеть
-детальное описание всех эндпоинтов, DTO-моделей и изучить примеры тел запросов
-(`@ApiBody`) и ответов (`@ApiResponse`).
+Swagger-документация генерируется автоматически: `http://localhost:3000/docs`

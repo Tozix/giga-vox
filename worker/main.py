@@ -1,10 +1,10 @@
 """
-Slave Node — точка входа (Socket.io версия).
+Worker Node — точка входа (Socket.IO).
 
 Запуск: python main.py
 
-Slave подключается к master по Socket.io, регистрируется,
-принимает задачи, исполняет их и возвращает результат.
+Воркер подключается к Master (Node.js backend) по Socket.IO,
+принимает задачи на транскрибацию и возвращает результат.
 """
 from __future__ import annotations
 
@@ -13,12 +13,12 @@ import os
 import signal
 import uuid
 from typing import Any, Dict
+from urllib.parse import urlencode, urlparse, urlunparse
 
 import psutil
 import socketio
 
 from config.config import Config
-from database.database import init_db
 from logger import NestLogger
 from services.node_protocol import (
     ResourceSnapshot,
@@ -36,9 +36,9 @@ from services.task_executor import (
 )
 
 config = Config()
-logger = NestLogger(name="SlaveNode", level=config.LOG_LEVEL, context="SlaveNode")
+logger = NestLogger(name="WorkerNode", level=config.LOG_LEVEL, context="WorkerNode")
 
-NODE_ID = config.NODE_ID or f"slave-{uuid.uuid4().hex[:8]}"
+NODE_ID = config.NODE_ID or f"worker-{uuid.uuid4().hex[:8]}"
 
 # Состояние ноды
 _active_jobs = 0
@@ -76,14 +76,14 @@ async def _send_heartbeat():
                     resources=snapshot,
                     running_tasks=list(_running_tasks.keys()),
                 )
-                await sio.emit("heartbeat", payload.model_dump())
+                await sio.emit("heartbeat", payload.model_dump(), namespace="/ws/node")
             except Exception as e:
                 logger.warn(f"Ошибка отправки heartbeat: {e}")
         await asyncio.sleep(config.HEARTBEAT_INTERVAL_SEC)
 
 @sio.event(namespace="/ws/node")
 async def connect():
-    logger.info(f"Успешно подключено к Master (NodeID: {NODE_ID})")
+    logger.info(f"Подключено к Master (NodeID: {NODE_ID})")
 
 @sio.event(namespace="/ws/node")
 async def disconnect():
@@ -177,44 +177,37 @@ async def on_task_cancel(data: Dict[str, Any]):
         task.cancel()
         logger.info(f"Задача {task_id} отменена по запросу Master")
 
+def _build_connect_url(base_url: str, token: str, node_id: str) -> str:
+    """Добавляет token и nodeId как query-параметры к URL Master."""
+    parsed = urlparse(base_url)
+    query = urlencode({"token": token, "nodeId": node_id})
+    return urlunparse(parsed._replace(query=query))
+
 async def main():
-    logger.info(f"Запуск Slave Node {NODE_ID}...")
-    init_db()
+    logger.info(f"Запуск Worker Node {NODE_ID}...")
     init_torch()
     await preload_models()
-    
-    # Формируем URL для подключения
-    # NestJS socket.io по умолчанию работает на /socket.io/
-    # Мы используем namespace /ws/node
-    url = config.MASTER_WS_URL # Должен быть вида http://master:3000
-    
-    auth_query = {
-        "token": config.NODE_TOKEN,
-        "nodeId": NODE_ID
-    }
 
-    # Запускаем цикл подключения
-    logger.info(f"Подключение к Master: {url}")
-    
+    url = _build_connect_url(config.MASTER_WS_URL, config.NODE_TOKEN, NODE_ID)
+    logger.info(f"Подключение к Master: {config.MASTER_WS_URL}")
+
     asyncio.create_task(_send_heartbeat())
-    
+
     try:
         await sio.connect(
             url,
             namespaces=["/ws/node"],
-            auth=auth_query, # Или в query
             socketio_path="socket.io",
         )
         await _shutdown_event.wait()
     except Exception as e:
         logger.error(f"Критическая ошибка: {e}")
     finally:
-        # cleanup
         for t in list(_running_tasks.values()):
             t.cancel()
         await sio.disconnect()
         await close_models()
-        logger.info("Slave Node остановлен")
+        logger.info("Worker Node остановлен")
 
 if __name__ == "__main__":
     # Обработка сигналов завершения

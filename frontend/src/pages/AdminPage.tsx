@@ -1,406 +1,261 @@
-import { WorkerList } from "@/components/WorkerList";
-import { apiService } from "@/services/api";
-import type { ApiToken, WorkerNode } from "@/types/api";
-import dayjs from "dayjs";
-import { FormEvent, useEffect, useState } from "react";
+import { WorkerList } from '@/components/WorkerList'
+import { apiService } from '@/services/api'
+import type { ApiToken, WorkerNode } from '@/types/api'
+import dayjs from 'dayjs'
+import { FormEvent, useEffect, useState } from 'react'
 
 export const AdminPage = () => {
-  const [tokens, setTokens] = useState<ApiToken[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-  const [showCreateForm, setShowCreateForm] = useState(false);
-  const [newTokenName, setNewTokenName] = useState("");
-  const [creating, setCreating] = useState(false);
-  const [editingToken, setEditingToken] = useState<ApiToken | null>(null);
-  const [editName, setEditName] = useState("");
-  const [editActive, setEditActive] = useState(true);
-  const [copiedTokenId, setCopiedTokenId] = useState<number | null>(null);
-  const [workers, setWorkers] = useState<WorkerNode[]>([]);
+  const [tokens, setTokens] = useState<ApiToken[]>([])
+  const [workers, setWorkers] = useState<WorkerNode[]>([])
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+
+  const [showCreate, setShowCreate] = useState(false)
+  const [newName, setNewName] = useState('')
+  const [creating, setCreating] = useState(false)
+
+  const [editToken, setEditToken] = useState<ApiToken | null>(null)
+  const [editName, setEditName] = useState('')
+  const [editActive, setEditActive] = useState(true)
+
+  const [copiedId, setCopiedId] = useState<number | null>(null)
 
   useEffect(() => {
-    loadTokens();
-    loadWorkers();
-    const interval = setInterval(loadWorkers, 15000);
-    return () => clearInterval(interval);
-  }, []);
-
-  const loadWorkers = async () => {
-    try {
-      const data = await apiService.getWorkers();
-      setWorkers(data);
-    } catch (err) {
-      console.error("Failed to load workers:", err);
-    }
-  };
+    loadTokens()
+    loadWorkers()
+    const interval = setInterval(loadWorkers, 15_000)
+    return () => clearInterval(interval)
+  }, [])
 
   const loadTokens = async () => {
     try {
-      setLoading(true);
-      const data = await apiService.getTokens();
-      setTokens(data);
-      setError("");
+      setLoading(true)
+      setTokens(await apiService.getTokens())
+      setError('')
     } catch (err: any) {
-      setError(err.response?.data?.detail || "Ошибка загрузки токенов");
+      setError(err.response?.data?.message || 'Ошибка загрузки токенов')
     } finally {
-      setLoading(false);
+      setLoading(false)
     }
-  };
+  }
+
+  const loadWorkers = async () => {
+    try {
+      const res = await apiService.getWorkers()
+      setWorkers(res.data)
+    } catch { /* silent */ }
+  }
 
   const handleCreate = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!newTokenName.trim()) {
-      setError("Введите название токена");
-      return;
-    }
-
+    e.preventDefault()
+    if (!newName.trim()) return
     try {
-      setCreating(true);
-      const newToken = await apiService.createToken({ name: newTokenName });
-      setTokens([...tokens, newToken]);
-      setNewTokenName("");
-      setShowCreateForm(false);
-      setError("");
+      setCreating(true)
+      const created = await apiService.createToken({ name: newName })
+      setTokens((prev) => [created, ...prev])
+      setNewName('')
+      setShowCreate(false)
     } catch (err: any) {
-      setError(err.response?.data?.detail || "Ошибка создания токена");
+      setError(err.response?.data?.message || 'Ошибка создания токена')
     } finally {
-      setCreating(false);
+      setCreating(false)
     }
-  };
+  }
 
-  const handleEdit = (token: ApiToken) => {
-    setEditingToken(token);
-    setEditName(token.name);
-    setEditActive(token.is_active);
-  };
+  const startEdit = (t: ApiToken) => {
+    setEditToken(t)
+    setEditName(t.name ?? '')
+    setEditActive(t.isActive)
+  }
 
   const handleUpdate = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!editingToken || !editName.trim()) {
-      return;
-    }
-
+    e.preventDefault()
+    if (!editToken) return
     try {
-      const updated = await apiService.updateToken(editingToken.id, {
-        name: editName,
-        is_active: editActive,
-      });
-      setTokens(
-        tokens.map((t: ApiToken) => (t.id === updated.id ? updated : t)),
-      );
-      setEditingToken(null);
-      setError("");
+      const updated = await apiService.updateToken(editToken.id, { name: editName, isActive: editActive })
+      setTokens((prev) => prev.map((t) => (t.id === updated.id ? updated : t)))
+      setEditToken(null)
     } catch (err: any) {
-      setError(err.response?.data?.detail || "Ошибка обновления токена");
+      setError(err.response?.data?.message || 'Ошибка обновления')
     }
-  };
+  }
 
-  const handleDelete = async (tokenId: number) => {
-    if (!confirm("Вы уверены, что хотите деактивировать этот токен?")) {
-      return;
-    }
-
+  const handleDelete = async (id: number) => {
+    if (!confirm('Удалить этот токен? Действие необратимо.')) return
     try {
-      await apiService.deleteToken(tokenId);
-      setTokens(
-        tokens.map((t: ApiToken) =>
-          t.id === tokenId ? { ...t, is_active: false } : t,
-        ),
-      );
-      setError("");
+      await apiService.deleteToken(id)
+      setTokens((prev) => prev.filter((t) => t.id !== id))
     } catch (err: any) {
-      setError(err.response?.data?.detail || "Ошибка удаления токена");
+      setError(err.response?.data?.message || 'Ошибка удаления')
     }
-  };
+  }
 
-  const copyToClipboard = async (text: string, tokenId: number) => {
-    await navigator.clipboard.writeText(text);
-    setCopiedTokenId(tokenId);
-    setTimeout(() => setCopiedTokenId(null), 2000);
-  };
-
-  const formatDate = (dateString: string) => {
-    return dayjs(dateString).format("DD.MM.YYYY HH:mm:ss");
-  };
+  const copy = async (text: string, id: number) => {
+    await navigator.clipboard.writeText(text)
+    setCopiedId(id)
+    setTimeout(() => setCopiedId(null), 2000)
+  }
 
   if (loading) {
     return (
-      <div className="flex justify-center items-center h-64">
-        <div className="relative">
-          <div className="w-16 h-16 border-4 border-blue-200 border-t-blue-600 rounded-full animate-spin"></div>
-          <div className="absolute inset-0 flex items-center justify-center">
-            <span className="text-2xl">🔑</span>
-          </div>
-        </div>
+      <div className="flex items-center justify-center h-64">
+        <div className="h-10 w-10 rounded-full border-4 border-gray-700 border-t-indigo-500 animate-spin" />
       </div>
-    );
+    )
   }
 
   return (
-    <div className="px-4 py-6 sm:px-0">
-      <div className="bg-white/80 backdrop-blur-xl shadow-2xl rounded-2xl border border-white/20 overflow-hidden">
-        <div className="px-6 py-6 sm:px-8 sm:py-8">
-          <div className="flex justify-between items-center mb-8">
-            <div>
-              <h1 className="text-3xl font-bold bg-gradient-to-r from-blue-600 to-indigo-600 bg-clip-text text-transparent">
-                Управление токенами
-              </h1>
-              <p className="mt-1 text-sm text-gray-600">
-                Создавайте и управляйте API токенами
-              </p>
-            </div>
+    <div className="space-y-8">
+      {/* Header */}
+      <div className="flex items-center justify-between">
+        <div>
+          <h1 className="text-2xl font-bold text-white">API Токены</h1>
+          <p className="mt-1 text-sm text-gray-500">Управление токенами доступа к транскрибации</p>
+        </div>
+        <button
+          onClick={() => { setShowCreate(!showCreate); setError('') }}
+          className={`rounded-lg px-4 py-2 text-sm font-medium transition-colors ${
+            showCreate
+              ? 'bg-gray-800 text-gray-400 hover:text-gray-300'
+              : 'bg-indigo-600 text-white hover:bg-indigo-500'
+          }`}
+        >
+          {showCreate ? 'Отмена' : 'Создать токен'}
+        </button>
+      </div>
+
+      {error && (
+        <div className="rounded-lg bg-red-500/10 border border-red-500/20 px-4 py-3">
+          <p className="text-sm text-red-400">{error}</p>
+        </div>
+      )}
+
+      {/* Create form */}
+      {showCreate && (
+        <form onSubmit={handleCreate} className="rounded-xl border border-gray-800 bg-gray-900 p-5 space-y-4">
+          <div>
+            <label className="block text-sm font-medium text-gray-400 mb-1.5">Название токена</label>
+            <input
+              value={newName}
+              onChange={(e) => setNewName(e.target.value)}
+              placeholder="Например: Production API"
+              className="w-full rounded-lg border border-gray-700 bg-gray-800 px-3.5 py-2.5 text-sm text-gray-200 placeholder-gray-600 focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 outline-none transition-colors"
+            />
+          </div>
+          <div className="flex gap-2">
             <button
-              onClick={() => {
-                setShowCreateForm(!showCreateForm);
-                setError("");
-              }}
-              className="inline-flex items-center px-5 py-3 border border-transparent text-sm font-medium rounded-xl text-white bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500 shadow-lg hover:shadow-xl transition-all duration-200 transform hover:-translate-y-0.5"
+              type="submit"
+              disabled={creating || !newName.trim()}
+              className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-500 disabled:opacity-50 transition-colors"
             >
-              <span className="mr-2">{showCreateForm ? "✕" : "＋"}</span>
-              {showCreateForm ? "Отмена" : "Создать токен"}
+              {creating ? 'Создание...' : 'Создать'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowCreate(false)}
+              className="rounded-lg bg-gray-800 px-4 py-2 text-sm font-medium text-gray-400 hover:text-gray-300 transition-colors"
+            >
+              Отмена
             </button>
           </div>
+        </form>
+      )}
 
-          {error && (
-            <div className="mb-6 rounded-xl bg-red-50 border border-red-200 p-4 animate-shake">
-              <div className="flex items-center">
-                <span className="text-red-500 mr-2">⚠️</span>
-                <div className="text-sm text-red-800">{error}</div>
-              </div>
-            </div>
-          )}
-
-          {/* Create Form */}
-          {showCreateForm && (
-            <div className="mb-8 p-6 bg-gradient-to-r from-blue-50 to-indigo-50 rounded-2xl border border-blue-200/50 shadow-lg">
-              <form onSubmit={handleCreate} className="space-y-4">
-                <div>
-                  <label
-                    htmlFor="token_name"
-                    className="block text-sm font-medium text-gray-700 mb-2"
-                  >
-                    Название токена
-                  </label>
-                  <input
-                    id="token_name"
-                    type="text"
-                    value={newTokenName}
-                    onChange={(e) => setNewTokenName(e.target.value)}
-                    className="block w-full px-4 py-3 border border-gray-300 rounded-xl shadow-sm placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-all duration-200 bg-white"
-                    placeholder="Например: Мой токен"
-                  />
-                </div>
-                <div className="flex space-x-3">
-                  <button
-                    type="submit"
-                    disabled={creating}
-                    className="inline-flex items-center px-5 py-2.5 border border-transparent text-sm font-medium rounded-xl text-white bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500 disabled:opacity-50 shadow-lg hover:shadow-xl transition-all duration-200"
-                  >
-                    {creating ? (
-                      <>
-                        <svg
-                          className="animate-spin -ml-1 mr-2 h-4 w-4 text-white"
-                          xmlns="http://www.w3.org/2000/svg"
-                          fill="none"
-                          viewBox="0 0 24 24"
-                        >
-                          <circle
-                            className="opacity-25"
-                            cx="12"
-                            cy="12"
-                            r="10"
-                            stroke="currentColor"
-                            strokeWidth="4"
-                          ></circle>
-                          <path
-                            className="opacity-75"
-                            fill="currentColor"
-                            d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
-                          ></path>
-                        </svg>
-                        Создание...
-                      </>
-                    ) : (
-                      "Создать"
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setShowCreateForm(false)}
-                    className="inline-flex items-center px-5 py-2.5 border border-gray-300 text-sm font-medium rounded-xl text-gray-700 bg-white hover:bg-gray-50 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500 transition-all duration-200"
-                  >
-                    Отмена
-                  </button>
-                </div>
-              </form>
-            </div>
-          )}
-
-          {/* Tokens List */}
-          {tokens.length === 0 ? (
-            <div className="text-center py-12">
-              <div className="mx-auto h-16 w-16 bg-gray-100 rounded-full flex items-center justify-center mb-4">
-                <span className="text-3xl">🔑</span>
-              </div>
-              <h3 className="text-lg font-medium text-gray-900 mb-2">
-                Токены не найдены
-              </h3>
-              <p className="text-sm text-gray-500">
-                Создайте первый токен, чтобы начать работу
-              </p>
-            </div>
-          ) : (
-            <div className="overflow-hidden shadow-lg rounded-xl border border-gray-200">
-              <div className="overflow-x-auto">
-                <table className="min-w-full divide-y divide-gray-200">
-                  <thead className="bg-gradient-to-r from-gray-50 to-gray-100">
-                    <tr>
-                      <th className="px-6 py-4 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider">
-                        ID
-                      </th>
-                      <th className="px-6 py-4 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider">
-                        Название
-                      </th>
-                      <th className="px-6 py-4 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider">
-                        Токен
-                      </th>
-                      <th className="px-6 py-4 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider">
-                        Статус
-                      </th>
-                      <th className="px-6 py-4 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider">
-                        Создан
-                      </th>
-                      <th className="px-6 py-4 text-right text-xs font-semibold text-gray-700 uppercase tracking-wider">
-                        Действия
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody className="bg-white divide-y divide-gray-200">
-                    {tokens.map((token: ApiToken, index: number) => (
-                      <tr
-                        key={token.id}
-                        className="hover:bg-gradient-to-r hover:from-blue-50/50 hover:to-indigo-50/50 transition-all duration-200"
-                        style={{ animationDelay: `${index * 50}ms` }}
-                      >
-                        <td className="px-6 py-4 whitespace-nowrap">
-                          <div className="text-sm font-medium text-gray-900">
-                            #{token.id}
-                          </div>
-                        </td>
-                        <td className="px-6 py-4 whitespace-nowrap">
-                          {editingToken?.id === token.id ? (
-                            <input
-                              type="text"
-                              value={editName}
-                              onChange={(e) => setEditName(e.target.value)}
-                              className="block w-full px-3 py-2 border border-gray-300 rounded-lg shadow-sm placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent text-sm"
-                            />
-                          ) : (
-                            <div className="text-sm font-medium text-gray-900">
-                              {token.name}
-                            </div>
-                          )}
-                        </td>
-                        <td className="px-6 py-4">
-                          <div className="flex items-center space-x-2">
-                            <span className="font-mono text-xs text-gray-600 bg-gray-100 px-2 py-1 rounded">
-                              {token.token.substring(0, 24)}...
-                            </span>
-                            <button
-                              onClick={() =>
-                                copyToClipboard(token.token, token.id)
-                              }
-                              className="inline-flex items-center px-2.5 py-1.5 text-xs font-medium rounded-lg text-blue-600 bg-blue-50 hover:bg-blue-100 transition-all duration-200"
-                            >
-                              {copiedTokenId === token.id ? (
-                                <>
-                                  <span className="mr-1">✓</span>
-                                  Скопировано
-                                </>
-                              ) : (
-                                <>
-                                  <span className="mr-1">📋</span>
-                                  Копировать
-                                </>
-                              )}
-                            </button>
-                          </div>
-                        </td>
-                        <td className="px-6 py-4 whitespace-nowrap">
-                          {editingToken?.id === token.id ? (
-                            <label className="flex items-center">
-                              <input
-                                type="checkbox"
-                                checked={editActive}
-                                onChange={(e) =>
-                                  setEditActive(e.target.checked)
-                                }
-                                className="h-4 w-4 text-blue-600 focus:ring-blue-500 border-gray-300 rounded"
-                              />
-                              <span className="ml-2 text-sm text-gray-700">
-                                {editActive ? "Активен" : "Неактивен"}
-                              </span>
-                            </label>
-                          ) : (
-                            <span
-                              className={`inline-flex items-center px-3 py-1 rounded-full text-xs font-semibold ${
-                                token.is_active
-                                  ? "bg-green-100 text-green-800"
-                                  : "bg-red-100 text-red-800"
-                              }`}
-                            >
-                              {token.is_active ? "✓ Активен" : "✕ Неактивен"}
-                            </span>
-                          )}
-                        </td>
-                        <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
-                          {formatDate(token.created_at)}
-                        </td>
-                        <td className="px-6 py-4 whitespace-nowrap text-right text-sm font-medium">
-                          {editingToken?.id === token.id ? (
-                            <div className="flex space-x-2 justify-end">
-                              <button
-                                onClick={handleUpdate}
-                                className="text-blue-600 hover:text-blue-900 px-3 py-1.5 rounded-lg bg-blue-50 hover:bg-blue-100 transition-all duration-200"
-                              >
-                                Сохранить
-                              </button>
-                              <button
-                                onClick={() => setEditingToken(null)}
-                                className="text-gray-600 hover:text-gray-900 px-3 py-1.5 rounded-lg bg-gray-50 hover:bg-gray-100 transition-all duration-200"
-                              >
-                                Отмена
-                              </button>
-                            </div>
-                          ) : (
-                            <div className="flex space-x-2 justify-end">
-                              <button
-                                onClick={() => handleEdit(token)}
-                                className="text-blue-600 hover:text-blue-900 px-3 py-1.5 rounded-lg bg-blue-50 hover:bg-blue-100 transition-all duration-200"
-                              >
-                                ✏️ Редактировать
-                              </button>
-                              {token.is_active && (
-                                <button
-                                  onClick={() => handleDelete(token.id)}
-                                  className="text-red-600 hover:text-red-900 px-3 py-1.5 rounded-lg bg-red-50 hover:bg-red-100 transition-all duration-200"
-                                >
-                                  🚫 Деактивировать
-                                </button>
-                              )}
-                            </div>
-                          )}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          )}
-
-          <WorkerList workers={workers} />
+      {/* Token list */}
+      {tokens.length === 0 ? (
+        <div className="rounded-xl border border-dashed border-gray-800 bg-gray-900/50 py-12 text-center">
+          <svg className="mx-auto h-8 w-8 text-gray-700 mb-2" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor">
+            <path strokeLinecap="round" strokeLinejoin="round" d="M15 7a2 2 0 012 2m4 0a6 6 0 01-7.743 5.743L11 17H9v2H7v2H4a1 1 0 01-1-1v-2.586a1 1 0 01.293-.707l5.964-5.964A6 6 0 1121 9z" />
+          </svg>
+          <p className="text-sm text-gray-600">Нет токенов. Создайте первый.</p>
         </div>
-      </div>
+      ) : (
+        <div className="space-y-2">
+          {tokens.map((token) => (
+            <div
+              key={token.id}
+              className="rounded-xl border border-gray-800 bg-gray-900 p-4 flex flex-col sm:flex-row sm:items-center gap-4"
+            >
+              {editToken?.id === token.id ? (
+                /* Edit mode */
+                <form onSubmit={handleUpdate} className="flex-1 flex flex-col sm:flex-row gap-3 items-start sm:items-center">
+                  <input
+                    value={editName}
+                    onChange={(e) => setEditName(e.target.value)}
+                    className="flex-1 rounded-lg border border-gray-700 bg-gray-800 px-3 py-2 text-sm text-gray-200 focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 outline-none"
+                  />
+                  <label className="flex items-center gap-2 text-sm text-gray-400 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={editActive}
+                      onChange={(e) => setEditActive(e.target.checked)}
+                      className="h-4 w-4 rounded border-gray-600 bg-gray-800 text-indigo-600 focus:ring-indigo-500"
+                    />
+                    Активен
+                  </label>
+                  <div className="flex gap-2">
+                    <button type="submit" className="rounded-md bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 transition-colors">
+                      Сохранить
+                    </button>
+                    <button type="button" onClick={() => setEditToken(null)} className="rounded-md bg-gray-800 px-3 py-1.5 text-xs font-medium text-gray-400 hover:text-gray-300 transition-colors">
+                      Отмена
+                    </button>
+                  </div>
+                </form>
+              ) : (
+                /* View mode */
+                <>
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center gap-2 mb-1">
+                      <p className="text-sm font-medium text-gray-200 truncate">{token.name ?? `Token #${token.id}`}</p>
+                      <span className={`shrink-0 inline-flex rounded-full border px-2 py-0.5 text-[10px] font-bold ${
+                        token.isActive
+                          ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
+                          : 'bg-gray-700/30 text-gray-500 border-gray-700'
+                      }`}>
+                        {token.isActive ? 'Active' : 'Inactive'}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <code className="text-xs text-gray-600 font-mono truncate max-w-[200px]">{token.token}</code>
+                      <button
+                        onClick={() => copy(token.token, token.id)}
+                        className={`shrink-0 text-xs rounded px-2 py-0.5 transition-colors ${
+                          copiedId === token.id
+                            ? 'bg-emerald-500/10 text-emerald-400'
+                            : 'bg-gray-800 text-gray-500 hover:text-gray-400'
+                        }`}
+                      >
+                        {copiedId === token.id ? 'OK' : 'Copy'}
+                      </button>
+                    </div>
+                    <p className="text-[10px] text-gray-700 mt-1">
+                      Создан {dayjs(token.createdAt).format('DD.MM.YYYY HH:mm')}
+                    </p>
+                  </div>
+                  <div className="flex gap-2 shrink-0">
+                    <button
+                      onClick={() => startEdit(token)}
+                      className="rounded-md bg-gray-800 px-3 py-1.5 text-xs font-medium text-gray-400 hover:text-gray-300 transition-colors"
+                    >
+                      Изменить
+                    </button>
+                    <button
+                      onClick={() => handleDelete(token.id)}
+                      className="rounded-md bg-gray-800 px-3 py-1.5 text-xs font-medium text-red-400 hover:text-red-300 transition-colors"
+                    >
+                      Удалить
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Workers */}
+      <WorkerList workers={workers} />
     </div>
-  );
-};
+  )
+}

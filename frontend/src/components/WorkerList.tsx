@@ -1,96 +1,76 @@
-import { WorkerNode } from "@/types/api";
-import dayjs from "dayjs";
+import type { WorkerNode } from '@/types/api'
+import dayjs from 'dayjs'
 
 interface WorkerListProps {
-  workers: WorkerNode[];
+  workers: WorkerNode[]
 }
 
-export const WorkerList = ({ workers }: WorkerListProps) => {
-  const getStatusColor = (status: string) => {
-    switch (status) {
-      case "ONLINE":
-        return "bg-green-100 text-green-800 border-green-200";
-      case "DRAINING":
-        return "bg-yellow-100 text-yellow-800 border-yellow-200";
-      default:
-        return "bg-gray-100 text-gray-800 border-gray-200";
-    }
-  };
+const statusStyles: Record<string, string> = {
+  ONLINE: 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20',
+  DRAINING: 'bg-amber-500/10 text-amber-400 border-amber-500/20',
+  OFFLINE: 'bg-gray-700/30 text-gray-500 border-gray-700',
+}
 
-  return (
-    <div className="mt-8">
-      <h2 className="text-xl font-bold text-gray-900 mb-4 flex items-center">
-        <span className="mr-2">🖥️</span> Подключенные воркеры
-      </h2>
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-        {workers.map((worker) => (
-          <div
-            key={worker.id}
-            className="bg-white rounded-xl border border-gray-200 shadow-sm p-4 hover:shadow-md transition-shadow"
-          >
-            <div className="flex justify-between items-start mb-3">
-              <div>
-                <h3 className="font-mono text-sm font-bold text-blue-600">
-                  {worker.nodeId}
-                </h3>
-                <p className="text-xs text-gray-500">
-                  v{worker.version || "unknown"}
-                </p>
-              </div>
-              <span
-                className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${getStatusColor(
-                  worker.status,
-                )}`}
-              >
-                {worker.status}
-              </span>
-            </div>
+export const WorkerList = ({ workers }: WorkerListProps) => (
+  <div className="space-y-4">
+    <h2 className="text-lg font-semibold text-white">Воркеры</h2>
 
-            <div className="space-y-2">
-              <div className="flex justify-between text-xs">
-                <span className="text-gray-500">Задачи:</span>
-                <span className="font-medium">
-                  {worker.activeJobs} / {worker.maxQueue}
+    {workers.length === 0 ? (
+      <div className="rounded-xl border border-dashed border-gray-800 bg-gray-900/50 py-10 text-center">
+        <svg className="mx-auto h-8 w-8 text-gray-700 mb-2" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor">
+          <path strokeLinecap="round" strokeLinejoin="round" d="M5.25 14.25h13.5m-13.5 0a3 3 0 01-3-3m3 3a3 3 0 100 6h13.5a3 3 0 100-6m-16.5-3a3 3 0 013-3h13.5a3 3 0 013 3m-19.5 0a4.5 4.5 0 01.9-2.7L5.737 5.1a3.375 3.375 0 012.7-1.35h7.126c1.062 0 2.062.5 2.7 1.35l2.587 3.45a4.5 4.5 0 01.9 2.7m0 0a3 3 0 01-3 3m0 3h.008v.008h-.008v-.008zm0-6h.008v.008h-.008v-.008zm-3 6h.008v.008h-.008v-.008zm0-6h.008v.008h-.008v-.008z" />
+        </svg>
+        <p className="text-sm text-gray-600">Нет подключённых воркеров</p>
+      </div>
+    ) : (
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+        {workers.map((w) => {
+          const load = w.maxQueue > 0 ? (w.activeJobs / w.maxQueue) * 100 : 0
+          return (
+            <div key={w.id} className="rounded-xl border border-gray-800 bg-gray-900 p-4 space-y-3">
+              <div className="flex items-start justify-between">
+                <div>
+                  <p className="font-mono text-sm font-semibold text-indigo-400">{w.nodeId}</p>
+                  <p className="text-xs text-gray-600">v{w.version || '?'}</p>
+                </div>
+                <span className={`rounded-full border px-2 py-0.5 text-[10px] font-bold uppercase ${statusStyles[w.status] ?? statusStyles.OFFLINE}`}>
+                  {w.status}
                 </span>
               </div>
-              <div className="w-full bg-gray-100 rounded-full h-1.5">
-                <div
-                  className="bg-blue-500 h-1.5 rounded-full transition-all duration-500"
-                  style={{
-                    width: `${Math.min((worker.activeJobs / worker.maxQueue) * 100, 100)}%`,
-                  }}
-                ></div>
-              </div>
 
-              <div className="pt-2 border-t border-gray-50 mt-2 grid grid-cols-2 gap-2 text-[10px]">
-                <div>
-                  <p className="text-gray-400 uppercase">CPU</p>
-                  <p className="font-medium text-gray-700">
-                    {worker.capacityCpu || "N/A"} Cores
-                  </p>
+              <div>
+                <div className="flex justify-between text-xs text-gray-500 mb-1">
+                  <span>Задачи</span>
+                  <span>{w.activeJobs} / {w.maxQueue}</span>
                 </div>
-                <div>
-                  <p className="text-gray-400 uppercase">RAM</p>
-                  <p className="font-medium text-gray-700">
-                    {worker.capacityMemMb
-                      ? `${(worker.capacityMemMb / 1024).toFixed(1)} GB`
-                      : "N/A"}
-                  </p>
+                <div className="h-1.5 w-full rounded-full bg-gray-800">
+                  <div
+                    className="h-1.5 rounded-full bg-indigo-500 transition-all duration-500"
+                    style={{ width: `${Math.min(load, 100)}%` }}
+                  />
                 </div>
               </div>
 
-              <div className="mt-2 text-[10px] text-gray-400 italic">
-                Последний пинг: {dayjs(worker.lastSeenAt).format("HH:mm:ss")}
+              <div className="grid grid-cols-2 gap-2 text-xs">
+                <div>
+                  <p className="text-gray-600 uppercase tracking-wider">CPU</p>
+                  <p className="font-medium text-gray-400">{w.capacityCpu ?? '-'} cores</p>
+                </div>
+                <div>
+                  <p className="text-gray-600 uppercase tracking-wider">RAM</p>
+                  <p className="font-medium text-gray-400">
+                    {w.capacityMemMb ? `${(w.capacityMemMb / 1024).toFixed(1)} GB` : '-'}
+                  </p>
+                </div>
               </div>
+
+              <p className="text-[10px] text-gray-700">
+                Пинг: {dayjs(w.lastSeenAt).format('HH:mm:ss')}
+              </p>
             </div>
-          </div>
-        ))}
-        {workers.length === 0 && (
-          <div className="col-span-full py-8 text-center bg-gray-50 rounded-xl border border-dashed border-gray-300">
-            <p className="text-sm text-gray-500">Нет активных воркеров</p>
-          </div>
-        )}
+          )
+        })}
       </div>
-    </div>
-  );
-};
+    )}
+  </div>
+)

@@ -13,8 +13,6 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
-# Environment variables for worker
-ENV NODE_ROLE="slave"
 ENV LOG_LEVEL="INFO"
 
 CMD ["python", "main.py"]

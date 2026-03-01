@@ -4,7 +4,7 @@ services:
       context: ./worker
       dockerfile: Dockerfile
     environment:
-      - MASTER_WS_URL=ws://master:3000
+      - MASTER_WS_URL=http://master:3000
       - NODE_TOKEN=secret_node_token
       - NODE_ID=worker-1
       - LOG_LEVEL=INFO

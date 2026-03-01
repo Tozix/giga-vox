@@ -73,56 +73,31 @@ class Config:
         os.getenv("USE_PUNCTUATION_RESTORATION", "True"))
     USE_ML_PUNCTUATION = str_to_bool(
         os.getenv("USE_ML_PUNCTUATION", "False"))
-    PUNCTUATION_MODEL = os.getenv("PUNCTUATION_MODEL", None)
     LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")
 
-    # API
-    # Поддержка обоих вариантов имени переменной (API_KEY или AUTH_TOKEN)
-    API_KEY = os.getenv("API_KEY") or os.getenv("AUTH_TOKEN", "YOUR_API_KEY")
-    
-    # Database
-    DATABASE_URL = os.getenv(
-        "DATABASE_URL",
-        "postgresql://user:password@localhost:5432/giga_am_api"
-    )
-    
-    # Queue settings
-    MAX_CONCURRENT_TRANSCRIPTIONS = int(os.getenv("MAX_CONCURRENT_TRANSCRIPTIONS", "4"))
-    REALTIME_MAX_DURATION_SECONDS = int(os.getenv("REALTIME_MAX_DURATION_SECONDS", "180"))  # 3 минуты
-    
-    # Redis and Worker setup
-    REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
-    SHARED_AUDIO_DIR = os.getenv("SHARED_AUDIO_DIR", "/tmp/giga_am_audio")
-    TASK_RESULTS_DIR = os.getenv("TASK_RESULTS_DIR", "/tmp/giga_am_task_results")
-    
     # Speaker diarization (senko)
     DIARIZATION_DEVICE = os.getenv("DIARIZATION_DEVICE", "auto")  # auto|cpu|cuda
     DIARIZATION_MAX_SPEAKERS = int(os.getenv("DIARIZATION_MAX_SPEAKERS", "6"))
-    
-    # Admin
-    ADMIN_SECRET_KEY = os.getenv("ADMIN_SECRET_KEY", "change_this_secret_key_in_production")
-    ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "admin")
-    ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "admin")
-    ADMIN_PASSWORD_HASH = os.getenv("ADMIN_PASSWORD_HASH", None)  # Если указан, используется хеш вместо пароля
-    
-    # --- Master/Slave cluster ---
-    NODE_ROLE = os.getenv("NODE_ROLE", "master")  # master | slave
+    # mer_cos: порог слияния кластеров. По умолчанию 0.9 — меньше слияния, лучше разделение 2 спикеров (при 0.875 один кластер).
+    _mer_cos = os.getenv("DIARIZATION_MER_COS", "").strip()
+    if _mer_cos and _mer_cos.replace(".", "", 1).isdigit():
+        DIARIZATION_MER_COS = float(_mer_cos)
+    else:
+        DIARIZATION_MER_COS = 0.9
+    # Точный режим: короче подсегменты в senko — лучше разделение похожих голосов, чуть дольше по времени.
+    DIARIZATION_ACCURATE = str_to_bool(os.getenv("DIARIZATION_ACCURATE", "false"))
+    # Ресэмплинг в 16 kHz: librosa (soxr_hq) — качественнее, pydub — быстрее. При похожих голосах попробовать librosa.
+    DIARIZATION_RESAMPLE = (os.getenv("DIARIZATION_RESAMPLE", "pydub").strip().lower() or "pydub") in ("librosa", "1", "true")
+    # Пиковая нормализация перед диаризацией (может помочь при тихом/неравномерном звуке).
+    DIARIZATION_NORMALIZE_PEAK = str_to_bool(os.getenv("DIARIZATION_NORMALIZE_PEAK", "false"))
+    # Стерео: левый канал = спикер 1, правый = спикер 2 (для записей звонков с разделением по каналам).
+    DIARIZATION_STEREO_SPLIT = str_to_bool(os.getenv("DIARIZATION_STEREO_SPLIT", "false"))
+
+    # --- Подключение к Master (Node.js backend) ---
     NODE_ID = os.getenv("NODE_ID", "")  # уникальный id ноды; пусто = auto-generate
     NODE_TOKEN = os.getenv("NODE_TOKEN", "change_me_node_secret")
     MASTER_WS_URL = os.getenv("MASTER_WS_URL", "http://localhost:3000")
-    MASTER_API_URL = os.getenv("MASTER_API_URL", "http://localhost:3000")
     NODE_MAX_QUEUE = int(os.getenv("NODE_MAX_QUEUE", "4"))
     NODE_CPU_LIMIT_CORES = int(os.getenv("NODE_CPU_LIMIT_CORES", "0"))  # 0 = auto
     NODE_MEM_LIMIT_MB = int(os.getenv("NODE_MEM_LIMIT_MB", "0"))  # 0 = auto
-    LEASE_TTL_SEC = int(os.getenv("LEASE_TTL_SEC", "120"))
     HEARTBEAT_INTERVAL_SEC = int(os.getenv("HEARTBEAT_INTERVAL_SEC", "15"))
-    SCHEDULER_TICK_SEC = int(os.getenv("SCHEDULER_TICK_SEC", "5"))
-    MASTER_FALLBACK_MAX_JOBS = int(os.getenv("MASTER_FALLBACK_MAX_JOBS", "1"))
-
-    # CORS
-    @staticmethod
-    def get_cors_origins() -> List[str]:
-        """Получение списка разрешенных CORS адресов"""
-        cors_origins_str = os.getenv("CORS_ORIGINS", "http://localhost:5173")
-        origins = [origin.strip() for origin in cors_origins_str.split(",") if origin.strip()]
-        return origins if origins else ["http://localhost:5173"]

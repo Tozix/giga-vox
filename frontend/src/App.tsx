@@ -6,6 +6,7 @@ import { LoginPage } from './pages/LoginPage'
 import { TranscriptionPage } from './pages/TranscriptionPage'
 import { AdminPage } from './pages/AdminPage'
 import { StatisticsPage } from './pages/StatisticsPage'
+import { DocsPage } from './pages/DocsPage'
 
 function App() {
   return (
@@ -35,6 +36,14 @@ function App() {
               element={
                 <ProtectedRoute>
                   <StatisticsPage />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/docs"
+              element={
+                <ProtectedRoute>
+                  <DocsPage />
                 </ProtectedRoute>
               }
             />

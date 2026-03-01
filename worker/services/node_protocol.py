@@ -1,18 +1,18 @@
 """
-Pydantic-схемы WebSocket-протокола Master <-> Slave.
+Pydantic-схемы WebSocket-протокола Master <-> Worker.
 
 Типы сообщений:
-  register        slave -> master   регистрация ноды
-  register_ack    master -> slave   подтверждение регистрации
-  heartbeat       slave -> master   keepalive + resource snapshot
-  heartbeat_ack   master -> slave   ответ на heartbeat
-  task_offer       master -> slave   предложение задачи
-  task_accept     slave -> master   принятие задачи
-  task_reject     slave -> master   отклонение (нет ресурсов)
-  task_progress   slave -> master   промежуточный прогресс
-  task_result     slave -> master   финальный результат
-  task_failed     slave -> master   ошибка выполнения
-  task_cancel     master -> slave   отмена задачи на ноде
+  register        worker -> master   регистрация ноды
+  register_ack    master -> worker   подтверждение регистрации
+  heartbeat       worker -> master   keepalive + resource snapshot
+  heartbeat_ack   master -> worker   ответ на heartbeat
+  task_offer      master -> worker   предложение задачи
+  task_accept     worker -> master   принятие задачи
+  task_reject     worker -> master   отклонение (нет ресурсов)
+  task_progress   worker -> master   промежуточный прогресс
+  task_result     worker -> master   финальный результат
+  task_failed     worker -> master   ошибка выполнения
+  task_cancel     master -> worker   отмена задачи на ноде
 """
 from __future__ import annotations
 
@@ -39,7 +39,7 @@ class NodeMessage(BaseModel):
     payload: Dict[str, Any] = Field(default_factory=dict)
 
 
-# ---------- slave -> master ----------
+# ---------- worker -> master ----------
 
 class RegisterPayload(BaseModel):
     version: str = "1.0.0"
@@ -85,7 +85,7 @@ class TaskFailedPayload(BaseModel):
     error: str = ""
 
 
-# ---------- master -> slave ----------
+# ---------- master -> worker ----------
 
 class RegisterAckPayload(BaseModel):
     ok: bool = True
@@ -117,7 +117,7 @@ class TaskCancelPayload(BaseModel):
 
 # ---------- helpers ----------
 
-MSG_TYPES_FROM_SLAVE = {
+MSG_TYPES_FROM_WORKER = {
     "register", "heartbeat", "task_accept", "task_reject",
     "task_progress", "task_result", "task_failed",
 }

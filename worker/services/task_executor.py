@@ -1,7 +1,7 @@
 """
-Чистый исполнитель транскрибации — переиспользуется и на slave, и в master-fallback.
+Исполнитель транскрибации.
 
-Не зависит от ARQ, WS, API. Принимает параметры задачи, возвращает результат.
+Не зависит от WS или API. Принимает параметры задачи, возвращает результат.
 """
 from __future__ import annotations
 
@@ -68,12 +68,18 @@ async def _get_or_load_diarizer() -> SpeakerDiarizationService:
 
 
 async def preload_models():
-    """Предзагрузить модели из PRELOAD_MODELS."""
-    for m in Config.parse_preload_models():
+    """Предзагрузить модели при старте: MODEL_TYPE (дефолтная) + PRELOAD_MODELS.
+    Если модели нет на диске — GigaAM скачает её при загрузке.
+    """
+    to_load = list(Config.parse_preload_models())
+    default = config.MODEL_TYPE
+    if default not in to_load and default in config.ASR_MODELS:
+        to_load.insert(0, default)
+    for m in to_load:
         if m in config.ASR_MODELS:
             await _get_or_load_transcriber(m)
         else:
-            logger.warn(f"PRELOAD_MODELS: {m} не в ASR_MODELS, пропуск")
+            logger.warn(f"Модель {m} не в ASR_MODELS, пропуск")
 
 
 async def close_models():
@@ -154,21 +160,43 @@ async def execute_transcription(
                 if progress_callback:
                     await progress_callback(40.0, "transcribing")
                 if diarization_segments:
-                    result = await transcriber.transcribe_by_time_segments(
-                        local_file_path, diarization_segments, punctuation_mode=punctuation_mode,
+                    # Один длинный сегмент = один спикер: используем сегментацию ASR для вывода (удобнее, чем один блок на всё время).
+                    single_long = (
+                        len(diarization_segments) == 1
+                        and (float(diarization_segments[0].get("end", 0)) - float(diarization_segments[0].get("start", 0))) > 60.0
                     )
+                    if single_long:
+                        result = await transcriber.transcribe(local_file_path, punctuation_mode=punctuation_mode)
+                        raw_text = result.get("raw_text", "")
+                        normalized_text = result.get("transcriptText", "")
+                        asr_segments = result.get("segments", [])
+                        assigned_segments = diarizer.assign_speakers_to_asr_segments(asr_segments, [])
+                        output_variants = diarizer.build_output_variants(
+                            assigned_segments=assigned_segments,
+                            raw_text=raw_text,
+                            normalized_text=normalized_text,
+                        )
+                    else:
+                        result = await transcriber.transcribe_by_time_segments(
+                            local_file_path, diarization_segments, punctuation_mode=punctuation_mode,
+                        )
+                        raw_text = result.get("raw_text", "")
+                        normalized_text = result.get("transcriptText", "")
+                        asr_segments = result.get("segments", [])
+                        assigned_segments = diarizer.assign_speakers_to_asr_segments(asr_segments, diarization_segments)
+                        output_variants = diarizer.build_output_variants(
+                            assigned_segments=assigned_segments,
+                            raw_text=raw_text,
+                            normalized_text=normalized_text,
+                        )
                 else:
                     result = await transcriber.transcribe(local_file_path, punctuation_mode=punctuation_mode)
-
-                raw_text = result.get("raw_text", "")
-                normalized_text = result.get("transcriptText", "")
-                asr_segments = result.get("segments", [])
-                assigned_segments = diarizer.assign_speakers_to_asr_segments(asr_segments, diarization_segments)
-                output_variants = diarizer.build_output_variants(
-                    assigned_segments=assigned_segments,
-                    raw_text=raw_text,
-                    normalized_text=normalized_text,
-                )
+                    raw_text = result.get("raw_text", "")
+                    normalized_text = result.get("transcriptText", "")
+                    asr_segments = result.get("segments", [])
+                    output_variants = SpeakerDiarizationService.build_output_variants_fallback(
+                        asr_segments, raw_text, normalized_text,
+                    )
             except Exception as diarization_error:
                 diarization_fallback_reason = f"senko error={diarization_error!s}"
                 logger.warn(f"Diarization fallback: {diarization_fallback_reason}")

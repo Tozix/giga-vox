@@ -4,13 +4,77 @@ import os
 import platform
 import sys
 import tempfile
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
+import numpy as np
 import torch
 from pydub import AudioSegment
 
 from config.config import Config
 from logger import NestLogger
+
+
+def _load_audio_pydub(audio_path: str) -> AudioSegment:
+    """Загрузка через pydub (как сейчас)."""
+    return AudioSegment.from_file(audio_path)
+
+
+def _prepare_wav_mono_pydub(audio_path: str, out_path: str, normalize_peak: bool = False) -> None:
+    """Конвертация в 16 kHz mono 16-bit WAV через pydub."""
+    audio = _load_audio_pydub(audio_path)
+    audio = audio.set_frame_rate(16000).set_channels(1).set_sample_width(2)
+    if normalize_peak and len(audio):
+        peak = audio.max
+        if peak and peak > 0:
+            # пиковая нормализация к ~-1 dB (цель 0.9 от полной шкалы)
+            target = 0.9 * (2 ** 15 - 1)
+            import math
+            gain_db = 20 * math.log10(target / peak)
+            audio = audio.apply_gain(gain_db)
+    audio.export(out_path, format="wav")
+
+
+def _prepare_wav_mono_librosa(
+    audio_path: str, out_path: str, normalize_peak: bool = False
+) -> None:
+    """Конвертация в 16 kHz mono 16-bit WAV через torchaudio (качественный ресэмплинг).
+       Название сохранено для совместимости."""
+    try:
+        import torchaudio
+        import torchaudio.functional as F
+        import torch
+    except ImportError:
+        _prepare_wav_mono_pydub(audio_path, out_path, normalize_peak)
+        return
+        
+    waveform, sr = torchaudio.load(audio_path) # [channels, time]
+    if waveform.size(0) > 1:
+        waveform = waveform.mean(dim=0, keepdim=True)
+        
+    if sr != 16000:
+        # Качественный ресэмплинг
+        waveform = F.resample(waveform, sr, 16000)
+        
+    # Телефония 8kHz часто имеет сильный фоновый низкочастотный шум и DC-смещение.
+    # Фильтрация 300Hz - 3400Hz (типичная полоса пропускания телефона) помогает ECAPA-TDNN
+    # лучше различать голоса, убирая неинформативный шум, который доминирует в эмбеддингах.
+    try:
+        waveform = F.highpass_biquad(waveform, 16000, 300.0)
+        # waveform = F.lowpass_biquad(waveform, 16000, 3400.0) - не всегда полезно, лучше только highpass
+    except Exception:
+        pass
+        
+    y = waveform.squeeze(0).numpy()
+    if normalize_peak and y.size:
+        peak = np.abs(y).max()
+        if peak > 1e-10:
+            y = y * (0.9 / peak)
+            
+    y_int16 = (np.clip(y, -1.0, 1.0) * 32767).astype(np.int16)
+    # Экспорт через pydub, чтобы WAV был совместим с senko (как в pydub-сценарии)
+    raw = y_int16.tobytes()
+    seg = AudioSegment(data=raw, sample_width=2, frame_rate=16000, channels=1)
+    seg.export(out_path, format="wav")
 
 
 class SpeakerDiarizationService:
@@ -46,21 +110,122 @@ class SpeakerDiarizationService:
         num_speakers: Optional[int] = None,
         max_speakers: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
-        with tempfile.NamedTemporaryFile(suffix=".wav") as tmp_wav:
-            audio = AudioSegment.from_file(audio_path)
-            audio = audio.set_frame_rate(16000).set_channels(1).set_sample_width(2)
-            audio.export(tmp_wav.name, format="wav")
+        use_librosa = getattr(self.config, "DIARIZATION_RESAMPLE", False)
+        normalize_peak = getattr(self.config, "DIARIZATION_NORMALIZE_PEAK", False)
+        stereo_split = getattr(self.config, "DIARIZATION_STEREO_SPLIT", False) and (int(num_speakers or 2) == 2)
 
-            diarization_result = self.senko_diarizer.diarize(tmp_wav.name, generate_colors=False)
+        audio_seg = _load_audio_pydub(audio_path)
+        is_stereo = audio_seg.channels >= 2
+        if stereo_split and is_stereo:
+            return self._diarize_stereo_split(audio_path, use_librosa, normalize_peak)
+
+        src_rate = audio_seg.frame_rate or 0
+        src_rate_int = int(src_rate)
+        # Убрали принудительное отключение librosa для 8 kHz,
+        # так как pydub ресэмплинг (без антиалиасинга) сильно ухудшает качество диаризации
+        # (слияние всех голосов в один спикер из-за высокочастотного алиасинга).
+
+        tmp_path = tempfile.mktemp(suffix=".wav")
+        try:
+            if use_librosa:
+                _prepare_wav_mono_librosa(audio_path, tmp_path, normalize_peak)
+                self.logger.info("Diarization: WAV подготовлен через librosa (resample soxr_hq)")
+            else:
+                _prepare_wav_mono_pydub(audio_path, tmp_path, normalize_peak)
+            if normalize_peak and not use_librosa:
+                self.logger.info("Diarization: применена пиковая нормализация (pydub)")
+
+            use_accurate = getattr(self.config, "DIARIZATION_ACCURATE", False)
+            if use_accurate:
+                self.logger.info("Diarization: accurate=True (shorter subsegments, better for similar voices)")
+
+            target_speakers = int(num_speakers or 2) if speaker_mode == "fixed_2" else None
+            # Принудительно задаем точное количество спикеров для спектральной кластеризации,
+            # чтобы алгоритм не делал 1 спикера при плохом (телефонном) качестве звука.
+            if target_speakers and hasattr(self.senko_diarizer, 'spectral_cluster'):
+                try:
+                    self.senko_diarizer.spectral_cluster.cluster.k = target_speakers
+                    self.logger.info("Diarization: forced oracle_num=%s for SpectralCluster", target_speakers)
+                except Exception as e:
+                    self.logger.warn("Failed to force oracle_num: %s", e)
+
+            diarization_result = None
+            try:
+                diarization_result = self.senko_diarizer.diarize(
+                    tmp_path,
+                    accurate=use_accurate,
+                    generate_colors=False,
+                )
+            except Exception as e:
+                err_str = str(e)
+                if use_librosa and ("get_call_template" in err_str or "function" in err_str):
+                    self.logger.warn(
+                        "Diarization: senko ошибка при WAV из librosa (%s), повтор через pydub",
+                        err_str[:80],
+                    )
+                    _prepare_wav_mono_pydub(audio_path, tmp_path, normalize_peak)
+                    try:
+                        diarization_result = self.senko_diarizer.diarize(
+                            tmp_path,
+                            accurate=use_accurate,
+                            generate_colors=False,
+                        )
+                    except Exception:
+                        raise e
+                else:
+                    raise
+            if diarization_result is None:
+                diarization_result = {}
             merged_segments = (diarization_result or {}).get("merged_segments") or []
+            raw_segments_senko = (diarization_result or {}).get("raw_segments") or []
 
-        if not merged_segments:
+            raw_speakers = (diarization_result or {}).get("raw_speakers_detected")
+            merged_speakers = (diarization_result or {}).get("merged_speakers_detected")
+            n_merged = len(merged_segments)
+            if n_merged == 0:
+                self.logger.warn(
+                    "Senko diarize returned empty merged_segments (raw_speakers_detected=%s, merged_speakers_detected=%s)",
+                    raw_speakers,
+                    merged_speakers,
+                )
+            else:
+                self.logger.info(
+                    "Senko diarize: raw_speakers_detected=%s, merged_speakers_detected=%s, len(merged_segments)=%s",
+                    raw_speakers,
+                    merged_speakers,
+                    n_merged,
+                )
+
+            # Если запрашивали 2+ спикеров, а merged дал одного — берём raw_segments (до слияния пауз),
+            # чтобы не терять границы спикеров из кластеризации.
+            target_speakers = int(num_speakers or 2) if speaker_mode == "fixed_2" else (int(max_speakers or 0) or 999)
+            use_raw = (
+                target_speakers >= 2
+                and (merged_speakers or 0) < target_speakers
+                and (raw_speakers or 0) >= target_speakers
+                and len(raw_segments_senko) > 0
+            )
+            segments_source = raw_segments_senko if use_raw else merged_segments
+            if use_raw:
+                self.logger.info(
+                    "Using raw_segments (raw_speakers=%s, merged_speakers=%s) to preserve speaker boundaries",
+                    raw_speakers,
+                    merged_speakers,
+                )
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except Exception:
+                    pass
+
+        if not segments_source:
             return []
 
         label_map: Dict[str, int] = {}
         next_id = 1
         segments: List[Dict[str, Any]] = []
-        for seg in merged_segments:
+        for seg in segments_source:
             raw_label = str(seg.get("speaker", "SPEAKER_01"))
             if raw_label not in label_map:
                 label_map[raw_label] = next_id
@@ -82,6 +247,53 @@ class SpeakerDiarizationService:
             segments = self._collapse_to_n_speakers(segments, int(max_speakers))
 
         return sorted(segments, key=lambda x: x["start"])
+
+    def _diarize_stereo_split(
+        self, audio_path: str, use_librosa: bool, normalize_peak: bool
+    ) -> List[Dict[str, Any]]:
+        """Стерео: левый канал = спикер 1, правый = спикер 2. Запускаем senko на каждом канале отдельно и объединяем сегменты."""
+        audio = _load_audio_pydub(audio_path)
+        if audio.channels < 2:
+            return []
+        left = audio.split_to_mono()[0]
+        right = audio.split_to_mono()[1]
+        left_path = tempfile.mktemp(suffix="_L.wav")
+        right_path = tempfile.mktemp(suffix="_R.wav")
+        try:
+            left = left.set_frame_rate(16000).set_sample_width(2)
+            right = right.set_frame_rate(16000).set_sample_width(2)
+            left.export(left_path, format="wav")
+            right.export(right_path, format="wav")
+
+            self.logger.info("Diarization: режим stereo split (L=спикер 1, R=спикер 2)")
+            res_l = self.senko_diarizer.diarize(left_path, accurate=False, generate_colors=False)
+            res_r = self.senko_diarizer.diarize(right_path, accurate=False, generate_colors=False)
+            segs_l = (res_l or {}).get("merged_segments") or []
+            segs_r = (res_r or {}).get("merged_segments") or []
+
+            segments: List[Dict[str, Any]] = []
+            for s in segs_l:
+                segments.append({
+                    "start": round(float(s.get("start", 0)), 3),
+                    "end": round(float(s.get("end", 0)), 3),
+                    "speaker_id": 1,
+                    "speaker": "SPEAKER 1",
+                })
+            for s in segs_r:
+                segments.append({
+                    "start": round(float(s.get("start", 0)), 3),
+                    "end": round(float(s.get("end", 0)), 3),
+                    "speaker_id": 2,
+                    "speaker": "SPEAKER 2",
+                })
+            return sorted(segments, key=lambda x: x["start"])
+        finally:
+            for p in (left_path, right_path):
+                if p and os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except Exception:
+                        pass
 
     def assign_speakers_to_asr_segments(
         self,
@@ -267,12 +479,17 @@ class SpeakerDiarizationService:
         try:
             import senko
             senko_ver = getattr(senko, "__version__", "?")
-            self.senko_diarizer = senko.Diarizer(
-                device=device,
-                vad=vad_param,
-                warmup=warmup_param,
-                quiet=True,
-            )
+            diarizer_kw: Dict[str, Any] = {
+                "device": device,
+                "vad": vad_param,
+                "warmup": warmup_param,
+                "quiet": True,
+            }
+            mer_cos = getattr(self.config, "DIARIZATION_MER_COS", 0.9)
+            if mer_cos is not None and 0 < mer_cos <= 1:
+                diarizer_kw["mer_cos"] = mer_cos
+                self.logger.info("Senko Diarizer: mer_cos=%.3f (reduce over-merging)", mer_cos)
+            self.senko_diarizer = senko.Diarizer(**diarizer_kw)
         except Exception as e:
             arch = platform.machine().lower()
             hint = ""
