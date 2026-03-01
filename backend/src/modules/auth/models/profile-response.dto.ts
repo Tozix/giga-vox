@@ -13,6 +13,10 @@ export class ProfileResponseDto {
   })
   type: string;
 
-  @ApiProperty({ description: 'ID привязанного токена', example: 'cl...' })
-  tokenId: string;
+  @ApiProperty({
+    description: 'ID привязанного токена (null для входа администратора)',
+    example: 'cl...',
+    nullable: true,
+  })
+  tokenId: string | null;
 }

@@ -14,8 +14,9 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
   }
 
   async validate(payload: any) {
+    const isAdmin = payload.type === 'admin';
     return {
-      tokenId: payload.tokenId,
+      tokenId: isAdmin ? null : payload.tokenId,
       username: payload.username,
       type: payload.type,
     };

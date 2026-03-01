@@ -7,7 +7,7 @@ export interface AuthenticatedRequest extends Request {
   user: {
     username: string;
     type: string;
-    tokenId: string;
+    tokenId: string | null;
     [key: string]: unknown;
   };
 }

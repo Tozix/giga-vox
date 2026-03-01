@@ -1,12 +1,39 @@
-import { ArgumentsHost, Catch, ExceptionFilter, HttpException, HttpStatus } from '@nestjs/common';
+import {
+  ArgumentsHost,
+  Catch,
+  ExceptionFilter,
+  HttpException,
+  HttpStatus,
+  Logger,
+} from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { Request, Response } from 'express';
 
 @Catch()
 export class GlobalExceptionFilter implements ExceptionFilter {
+  private readonly logger = new Logger(GlobalExceptionFilter.name);
+
   catch(exception: unknown, host: ArgumentsHost) {
     const ctx = host.switchToHttp();
     const response = ctx.getResponse<Response>();
     const request = ctx.getRequest<Request>();
+
+    if (exception instanceof Prisma.PrismaClientKnownRequestError) {
+      const meta = exception.meta ? ` ${JSON.stringify(exception.meta)}` : '';
+      this.logger.warn(
+        `Prisma error ${exception.code}: ${exception.message}${meta}`,
+      );
+      if (exception.code === 'P2003') {
+        response.status(HttpStatus.BAD_REQUEST).json({
+          statusCode: HttpStatus.BAD_REQUEST,
+          timestamp: new Date().toISOString(),
+          path: request.url,
+          message: 'Некорректные данные (ссылка на объект)',
+        });
+        return;
+      }
+    }
+
     const status =
       exception instanceof HttpException
         ? exception.getStatus()

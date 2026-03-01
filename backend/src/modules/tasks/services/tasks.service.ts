@@ -22,13 +22,29 @@ export class TasksService {
   /**
    * Создает новую задачу на транскрибацию
    */
-  async create(dto: CreateTaskDto, tokenId: string, filePath?: string) {
+  async create(dto: CreateTaskDto, tokenId: string | number | null | undefined, filePath?: string) {
     const taskId = uuidv4();
     this.logger.log(`Создание задачи: ${taskId}`);
+
+    let resolvedTokenId: string | null = null;
+    if (tokenId != null && tokenId !== '') {
+      const idStr = String(tokenId);
+      const token = await this.prisma.token.findUnique({
+        where: { id: idStr },
+      });
+      if (token) {
+        resolvedTokenId = idStr;
+      } else {
+        this.logger.warn(
+          `Передан tokenId "${idStr}", но токен с таким id не найден. Задача создаётся без привязки к токену.`,
+        );
+      }
+    }
+
     return this.prisma.transcriptionTask.create({
       data: {
         taskId,
-        tokenId: tokenId ? String(tokenId) : null,
+        tokenId: resolvedTokenId,
         status: TaskStatus.PENDING,
         audioUrl: dto.audioUrl,
         filePath,
@@ -63,7 +79,7 @@ export class TasksService {
       },
     });
   }
-  async getTasksByToken(tokenId: string, filters: FiltersDto) {
+  async getTasksByToken(tokenId: string | null, filters: FiltersDto) {
     const { page = 1, limit = 50, search } = filters;
     const skip = (page - 1) * limit;
     const where = {
