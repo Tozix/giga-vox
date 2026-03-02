@@ -7,6 +7,8 @@ COPY package*.json ./
 RUN npm ci
 
 COPY . .
+# Prisma 7 читает URL из prisma.config.ts (process.env.DATABASE_URL). При сборке задаём заглушку.
+ENV DATABASE_URL="postgresql://build:build@localhost:5432/build"
 RUN npx prisma generate
 RUN npm run build
 
@@ -20,6 +22,9 @@ RUN npm ci --omit=dev
 
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/prisma ./prisma
+COPY --from=builder /app/prisma.config.ts ./
+# Для prisma generate при сборке образа (реальный URL подставится при запуске из env_file).
+ENV DATABASE_URL="postgresql://build:build@localhost:5432/build"
 RUN npx prisma generate
 
 # Миграции при старте (идемпотентно). Можно убрать и запускать вручную.
