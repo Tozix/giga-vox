@@ -110,6 +110,7 @@ export class TasksController {
   @ApiResponse({ status: 400, description: 'Неверные параметры запроса' })
   @UseInterceptors(
     FileInterceptor('file', {
+      limits: { fileSize: 100 * 1024 * 1024 }, // 100 МБ
       storage: diskStorage({
         destination: './uploads',
         filename: (req, file, cb) => {
@@ -198,6 +199,7 @@ export class TasksController {
   })
   @UseInterceptors(
     FileInterceptor('file', {
+      limits: { fileSize: 100 * 1024 * 1024 }, // 100 МБ
       storage: diskStorage({
         destination: './uploads',
         filename: (req, file, cb) => {

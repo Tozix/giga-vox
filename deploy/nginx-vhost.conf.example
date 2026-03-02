@@ -27,6 +27,9 @@ server {
     root /var/www/vox.agent-lia.ru;
     index index.html;
 
+    # Лимит загружаемого тела запроса (аудиофайлы до 100 МБ)
+    client_max_body_size 100M;
+
     # Логи
     access_log /var/log/nginx/vox.agent-lia.ru.access.log;
     error_log  /var/log/nginx/vox.agent-lia.ru.error.log;
