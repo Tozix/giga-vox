@@ -98,20 +98,40 @@ python scripts/run_transcription_test.py /path/to/audio.mp3 --no-diarization
 
 ### 4. Запуск Master Node через Docker (Production)
 
+Перед первым запуском подготовьте конфигурацию:
+
+```bash
+cp backend/.env.example backend/.env
+# Отредактируйте backend/.env: пароли БД, JWT_SECRET, NODE_TOKEN, ADMIN_*
+```
+
+Затем:
+
 ```bash
 ./deploy-master.sh
 ```
 
-Поднимет контейнеры `master` и `db` через `docker-compose.yml`.
+Поднимет контейнеры `master` и `db` через `docker-compose.yml` (переменные подхватываются из `backend/.env`).
 
-### 5. Запуск Worker Node через Docker
+### 5. Запуск Worker Node через Docker (отдельный сервер)
+
+Воркер ставится на **отдельной машине** и подключается к Master по URL.
+
+Перед первым запуском:
+
+```bash
+cp worker/.env.example worker/.env
+# Обязательно: MASTER_WS_URL — URL твоего мастер-сервера (https://api.example.com или http://IP:3000)
+# NODE_TOKEN — такой же, как в backend/.env на мастер-ноде
+```
+
+Запуск:
 
 ```bash
 ./deploy-worker.sh
 ```
 
-Можно скопировать `docker-compose.worker.yml`, `worker/` и `deploy-worker.sh` на
-любую машину для масштабирования кластера.
+На сервере только контейнер воркера; сеть Docker с мастером не нужна. Можно копировать `docker-compose.worker.yml`, `worker/` и `deploy-worker.sh` на любую машину и масштабировать воркеры.
 
 ## Конфигурация
 
