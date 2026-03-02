@@ -1,14 +1,14 @@
-import { forwardRef, Inject, Logger } from '@nestjs/common';
+import { forwardRef, Inject, Logger, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import {
-  ConnectedSocket,
-  MessageBody,
-  OnGatewayConnection,
-  OnGatewayDisconnect,
-  SubscribeMessage,
-  WebSocketGateway,
-  WebSocketServer,
+    ConnectedSocket,
+    MessageBody,
+    OnGatewayConnection,
+    OnGatewayDisconnect,
+    SubscribeMessage,
+    WebSocketGateway,
+    WebSocketServer,
 } from '@nestjs/websockets';
 import { TaskStatus } from '@prisma/client';
 import { Server, Socket } from 'socket.io';
@@ -26,9 +26,13 @@ import { WorkersService } from './workers.service';
     origin: '*',
   },
   namespace: 'ws/node',
+  // Воркер может надолго блокировать event loop (диаризация), не успевая отвечать на ping.
+  // У воркера сокет вынесен в отдельный поток, но на всякий случай ставим большой таймаут.
+  pingTimeout: 600_000, // 10 минут
+  pingInterval: 25_000, // 25 сек
 })
 export class WorkersGateway
-  implements OnGatewayConnection, OnGatewayDisconnect
+  implements OnGatewayConnection, OnGatewayDisconnect, OnModuleInit
 {
   @WebSocketServer()
   server: Server;
@@ -44,6 +48,13 @@ export class WorkersGateway
     private readonly taskScheduler: TaskScheduler,
     private readonly eventEmitter: EventEmitter2,
   ) {}
+
+  async onModuleInit() {
+    // При старте бэкенда восстанавливаем задачи, которые могли зависнуть 
+    // (например, бэк упал, воркеры отвалились или перезапустились).
+    // На этом этапе активных соединений ещё нет, поэтому onlineNodeIds будет [].
+    await this.tasksService.recoverStuckTasks([]);
+  }
 
   /**
    * Возвращает nodeId всех воркеров, у которых сейчас открыто WebSocket-соединение.
@@ -188,7 +199,7 @@ export class WorkersGateway
     }
 
     await this.tasksService.completeTask(data.task_id, data);
-    // activeJobs обновляются из heartbeat воркера, декремент не нужен
+    return { ok: true, task_id: data.task_id };
   }
 
   /**
@@ -220,6 +231,6 @@ export class WorkersGateway
     }
 
     await this.tasksService.failTask(data.task_id, data.error);
-    // activeJobs обновляются из heartbeat воркера, декремент не нужен
+    return { ok: true, task_id: data.task_id };
   }
 }

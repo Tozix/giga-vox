@@ -110,6 +110,41 @@ export class TasksService {
   }
 
   /**
+   * Сбрасывает в PENDING задачи, которые «зависли» (PROCESSING/ASSIGNED), 
+   * если их исполнитель (assignedNodeId) не в списке онлайн-нод.
+   */
+  async recoverStuckTasks(onlineNodeIds: string[]) {
+    const onlineSet = new Set(onlineNodeIds);
+    const stuck = await this.prisma.transcriptionTask.findMany({
+      where: {
+        status: { in: [TaskStatus.PROCESSING, TaskStatus.PENDING] }, // PENDING тоже проверяем, если там назначен nodeId
+        assignedNodeId: { not: null },
+      },
+      select: { taskId: true, assignedNodeId: true, status: true },
+    });
+
+    const toReset = stuck.filter(
+      (t) => t.assignedNodeId && !onlineSet.has(t.assignedNodeId),
+    );
+
+    if (toReset.length === 0) return { count: 0 };
+
+    const taskIds = toReset.map((t) => t.taskId);
+    await this.prisma.transcriptionTask.updateMany({
+      where: { taskId: { in: taskIds } },
+      data: {
+        status: TaskStatus.PENDING,
+        assignedNodeId: null,
+      },
+    });
+
+    this.logger.log(
+      `Восстановлено зависших задач: ${toReset.length} (ноды были оффлайн при запуске)`,
+    );
+    return { count: toReset.length };
+  }
+
+  /**
    * Возвращает статус задачи по taskId (для идемпотентной обработки результата).
    */
   async getTaskStatus(taskId: string): Promise<{ status: TaskStatus } | null> {

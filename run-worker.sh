@@ -21,9 +21,17 @@ echo "-> Activating virtual environment..."
 # shellcheck disable=SC1091
 source "$VENV_DIR/bin/activate"
 
-echo "-> Installing / updating dependencies..."
-pip install --quiet --upgrade pip
-pip install --quiet -r requirements.txt
+HASH_FILE="$VENV_DIR/.requirements.hash"
+CURRENT_HASH=$(md5sum requirements.txt | cut -d' ' -f1)
+
+if [ ! -f "$HASH_FILE" ] || [ "$(cat "$HASH_FILE")" != "$CURRENT_HASH" ]; then
+  echo "-> Installing / updating dependencies (changes detected)..."
+  pip install --quiet --upgrade pip
+  pip install --quiet -r requirements.txt
+  echo "$CURRENT_HASH" > "$HASH_FILE"
+else
+  echo "-> Dependencies are up to date (no changes in requirements.txt)."
+fi
 
 if [ -f .env ]; then
   echo "-> .env file found, worker will load it automatically"

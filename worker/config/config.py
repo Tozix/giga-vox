@@ -35,6 +35,8 @@ else:
 
 
 class Config:
+    BASE_DIR = BASE_DIR
+
     @staticmethod
     def str_to_bool(value):
         if isinstance(value, str):
