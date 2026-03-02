@@ -156,6 +156,16 @@ export class TasksService {
   }
 
   /**
+   * Находит информацию о задаче по её уникальному идентификатору (без исключения)
+   */
+  async findByTaskId(taskId: string) {
+    return this.prisma.transcriptionTask.findUnique({
+      where: { taskId },
+      select: { taskId: true, filePath: true, status: true },
+    });
+  }
+
+  /**
    * Находит информацию о задаче по её уникальному идентификатору
    */
   async findOne(taskId: string) {

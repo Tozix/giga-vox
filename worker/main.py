@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Set, Tuple
 from urllib.parse import urlencode, urlparse, urlunparse
 
+import aiohttp
 import psutil
 import socketio
 
@@ -344,6 +345,23 @@ def _worker_loop():
                 error="Task cancelled",
             )
             out_queue.put(("failed", fail.model_dump()))
+        except aiohttp.ClientResponseError as e:
+            if e.status == 404:
+                msg = (
+                    "Аудиофайл задачи недоступен (404). "
+                    "Возможно, задача уже обработана или файл удалён на мастер-ноде."
+                )
+            else:
+                msg = f"Ошибка загрузки аудио: {e.status} {e.message}"
+            logger.error(f"Задача {offer.task_id}: {msg}")
+            out_queue.put((
+                "failed",
+                TaskFailedPayload(
+                    task_id=offer.task_id,
+                    attempt=offer.attempt,
+                    error=msg,
+                ).model_dump(),
+            ))
         except Exception as e:
             logger.error(f"Ошибка при выполнении задачи {offer.task_id}: {e}", exc_info=True)
             fail = TaskFailedPayload(

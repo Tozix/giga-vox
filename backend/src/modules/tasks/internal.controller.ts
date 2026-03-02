@@ -76,9 +76,12 @@ export class InternalController {
       throw new HttpException('invalid token', HttpStatus.FORBIDDEN);
     }
 
-    const task = await this.tasksService.findOne(taskId);
-    if (!task || !task.filePath) {
-      throw new HttpException('file not found', HttpStatus.NOT_FOUND);
+    const task = await this.tasksService.findByTaskId(taskId);
+    if (!task) {
+      throw new HttpException('task not found', HttpStatus.NOT_FOUND);
+    }
+    if (!task.filePath) {
+      throw new HttpException('file not found (no file path)', HttpStatus.NOT_FOUND);
     }
 
     if (!existsSync(task.filePath)) {
