@@ -27,5 +27,5 @@ COPY --from=builder /app/prisma.config.ts ./
 ENV DATABASE_URL="postgresql://build:build@localhost:5432/build"
 RUN npx prisma generate
 
-# Миграции при старте (идемпотентно). Можно убрать и запускать вручную.
-CMD ["sh", "-c", "npx prisma migrate deploy && node dist/main.js"]
+# Миграции при старте (идемпотентно). Nest с outDir+src даёт dist/src/main.js.
+CMD ["sh", "-c", "npx prisma migrate deploy && node dist/src/main.js"]
