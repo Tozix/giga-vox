@@ -4,6 +4,7 @@ import { ProtectedRoute } from './components/ProtectedRoute'
 import { Layout } from './components/Layout'
 import { LoginPage } from './pages/LoginPage'
 import { TranscriptionPage } from './pages/TranscriptionPage'
+import { ActiveTasksPage } from './pages/ActiveTasksPage'
 import { AdminPage } from './pages/AdminPage'
 import { StatisticsPage } from './pages/StatisticsPage'
 import { DocsPage } from './pages/DocsPage'
@@ -20,6 +21,14 @@ function App() {
               element={
                 <ProtectedRoute>
                   <TranscriptionPage />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/tasks"
+              element={
+                <ProtectedRoute>
+                  <ActiveTasksPage />
                 </ProtectedRoute>
               }
             />

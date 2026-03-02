@@ -35,4 +35,13 @@ export class FiltersDto {
   @IsString({ message: 'Поисковый запрос должен быть строкой' })
   @IsOptional()
   search?: string;
+
+  @ApiPropertyOptional({
+    description:
+      'Фильтр по статусу задачи. Несколько значений через запятую: PENDING, PROCESSING, COMPLETED, FAILED',
+    example: 'PENDING,PROCESSING',
+  })
+  @IsString()
+  @IsOptional()
+  status?: string;
 }

@@ -192,8 +192,14 @@ export class TasksService {
     });
   }
   async getTasksByToken(tokenId: string | null, filters: FiltersDto) {
-    const { page = 1, limit = 50, search } = filters;
+    const { page = 1, limit = 50, search, status } = filters;
     const skip = (page - 1) * limit;
+    const validStatuses = Object.values(TaskStatus);
+    const statusList: TaskStatus[] =
+      status?.trim()
+        ?.split(',')
+        .map((s) => s.trim().toUpperCase())
+        .filter((s): s is TaskStatus => validStatuses.includes(s as TaskStatus)) ?? [];
     const where = {
       tokenId,
       ...(search
@@ -209,6 +215,7 @@ export class TasksService {
             ],
           }
         : {}),
+      ...(statusList.length > 0 ? { status: { in: statusList } } : {}),
     };
     const [tasks, total] = await Promise.all([
       this.prisma.transcriptionTask.findMany({

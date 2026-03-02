@@ -7,6 +7,7 @@ import type {
 } from "@/types/api";
 import { isE2EModel } from "@/types/api";
 import { FormEvent, useEffect, useRef, useState } from "react";
+import { Link } from "react-router-dom";
 
 const ASR_MODEL_OPTIONS: { value: AsrModel; label: string }[] = [
   { value: "v2_ctc", label: "V2 CTC" },
@@ -389,6 +390,12 @@ export const TranscriptionPage = () => {
             <p className="text-sm text-gray-500 mb-6">
               Идёт транскрибация файлов, пожалуйста подождите...
             </p>
+            <Link
+              to="/tasks"
+              className="text-sm text-indigo-400 hover:text-indigo-300 underline mb-4"
+            >
+              Перейти к списку задач в работе →
+            </Link>
 
             <div className="w-full max-w-md space-y-3 mt-4 text-left">
               {tasks.map((task, idx) => (
@@ -694,6 +701,13 @@ export const TranscriptionPage = () => {
                 "Начать транскрибацию"
               )}
             </button>
+            <p className="text-center text-xs text-gray-500">
+              После отправки можно уйти со страницы — список задач в очереди и в обработке сохраняется на странице{" "}
+              <Link to="/tasks" className="text-indigo-400 hover:text-indigo-300 underline">
+                Задачи в работе
+              </Link>
+              .
+            </p>
           </form>
         </div>
       )}

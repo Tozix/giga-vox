@@ -127,9 +127,9 @@ class ApiService {
     return res.data
   }
 
-  async getHistory(page = 1, limit = 20): Promise<TasksPaginateResponse> {
+  async getHistory(page = 1, limit = 20, status?: string): Promise<TasksPaginateResponse> {
     const res = await this.api.get<TasksPaginateResponse>('/api/v1/transcription/history', {
-      params: { page, limit },
+      params: { page, limit, ...(status ? { status } : {}) },
     })
     return res.data
   }
