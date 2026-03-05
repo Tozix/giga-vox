@@ -1,5 +1,6 @@
 import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import * as crypto from 'crypto';
+import { JwtService } from '@nestjs/jwt';
 import { FiltersDto } from '../../../common/models/filters.dto';
 import { PrismaService } from '../../../core/prisma/prisma.service';
 import { CreateTokenDto } from '../models/create-token.dto';
@@ -7,36 +8,46 @@ import { UpdateTokenDto } from '../models/update-token.dto';
 
 /**
  * Сервис для управления API токенами.
- * Реализует CRUD операции и логику генерации безопасных токенов.
+ * Реализует CRUD операции и логику генерации JWT-токенов с бессрочным сроком жизни.
  */
 @Injectable()
 export class TokensService {
   private readonly logger = new Logger(TokensService.name);
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly jwtService: JwtService,
+  ) {}
 
   /**
-   * Генерирует криптографически стойкую строку токена.
-   */
-  private generateTokenValue(): string {
-    return crypto.randomBytes(32).toString('hex');
-  }
-
-  /**
-   * Создает новый API токен.
+   * Создает новый API токен (JWT с бессрочным сроком жизни).
    */
   async create(dto: CreateTokenDto) {
-    const tokenValue = this.generateTokenValue();
     const name = dto.name || `Token ${new Date().toISOString()}`;
+    const placeholder = crypto.randomBytes(16).toString('hex');
 
     this.logger.log(`Создание нового токена: ${name}`);
 
-    return this.prisma.token.create({
+    const record = await this.prisma.token.create({
       data: {
-        token: tokenValue,
+        token: placeholder,
         name,
         isActive: true,
       },
+    });
+
+    const jwt = this.jwtService.sign(
+      {
+        type: 'api',
+        tokenId: record.id,
+        username: name,
+      },
+      { expiresIn: undefined },
+    );
+
+    return this.prisma.token.update({
+      where: { id: record.id },
+      data: { token: jwt },
     });
   }
 

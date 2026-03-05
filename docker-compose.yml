@@ -31,6 +31,16 @@ services:
     networks:
       - gigavox_net
 
+  adminer:
+    image: adminer
+    ports:
+      - "3381:8080"
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - gigavox_net
+
 networks:
   gigavox_net:
     driver: bridge
