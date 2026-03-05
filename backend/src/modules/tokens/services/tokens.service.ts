@@ -42,7 +42,7 @@ export class TokensService {
         tokenId: record.id,
         username: name,
       },
-      { expiresIn: undefined },
+      { expiresIn: '999999d' }, // дней — по сути бессрочно
     );
 
     return this.prisma.token.update({
