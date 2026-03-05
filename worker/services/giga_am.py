@@ -4,7 +4,7 @@ import tempfile
 import time
 import warnings
 from contextlib import contextmanager
-from typing import List, Tuple, Optional
+from typing import Awaitable, Callable, List, Optional, Tuple
 from logger import NestLogger
 import aiohttp
 import gigaam
@@ -315,7 +315,12 @@ class AudioTranscriberGigaAM:
 
         return text
 
-    async def transcribe(self, audio_path: str, punctuation_mode: str = "basic") -> dict:
+    async def transcribe(
+        self,
+        audio_path: str,
+        punctuation_mode: str = "basic",
+        progress_callback: Optional[Callable[[int, int], Awaitable[None]]] = None,
+    ) -> dict:
         """Основной метод транскрибации с детальным логированием"""
         device = 'GPU' if torch.cuda.is_available() else 'CPU'
         self.logger.info(f"Используемое устройство обработки: {device}")
@@ -350,11 +355,19 @@ class AudioTranscriberGigaAM:
 
                 # Семафор для ограничения параллельных задач
                 semaphore = asyncio.Semaphore(self.max_concurrent_tasks)
+                total_chunks = len(chunks)
+                progress_lock = asyncio.Lock()
+                completed = [0]  # mutable for closure
 
                 async def process_with_semaphore(start: int, end: int, i: int):
                     async with semaphore:
                         segment = audio[start:end]
-                        return await self._process_segment(segment, i, len(chunks))
+                        out = await self._process_segment(segment, i, total_chunks)
+                        if progress_callback:
+                            async with progress_lock:
+                                completed[0] += 1
+                                await progress_callback(completed[0], total_chunks)
+                        return out
 
                 # Создаем и запускаем задачи с ограничением
                 tasks = []
@@ -431,6 +444,7 @@ class AudioTranscriberGigaAM:
         audio_path: str,
         time_segments: List[dict],
         punctuation_mode: str = "basic",
+        progress_callback: Optional[Callable[[int, int], Awaitable[None]]] = None,
     ) -> dict:
         """
         Транскрибация по заранее заданным временным сегментам (в секундах).
@@ -466,8 +480,11 @@ class AudioTranscriberGigaAM:
                 output_segments = []
                 raw_parts = []
                 normalized_parts = []
+                sorted_segments = sorted(time_segments, key=lambda x: x.get("start", 0.0))
+                total_segments = len(sorted_segments)
+                processed_count = 0
 
-                for i, seg in enumerate(sorted(time_segments, key=lambda x: x.get("start", 0.0)), start=1):
+                for i, seg in enumerate(sorted_segments, start=1):
                     start_sec = max(0.0, float(seg.get("start", 0.0)))
                     end_sec = max(start_sec, float(seg.get("end", start_sec)))
                     start_ms = int(start_sec * 1000)
@@ -512,6 +529,9 @@ class AudioTranscriberGigaAM:
                     )
                     raw_parts.append(turn_raw)
                     normalized_parts.append(turn_text)
+                    processed_count += 1
+                    if progress_callback:
+                        await progress_callback(processed_count, total_segments)
 
                 raw_text = self.segment_delimiter.join(raw_parts).strip()
                 normalized_text = self.segment_delimiter.join(normalized_parts).strip()

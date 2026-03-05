@@ -175,12 +175,27 @@ export const ActiveTasksPage = () => {
 
                   {isActive && task.progressPct != null && (
                     <div className="mt-3">
+                      <div className="flex justify-between items-center text-xs text-gray-500 mb-1">
+                        <span>
+                          {task.lastStage === "loading_audio" && "Загрузка аудио"}
+                          {task.lastStage === "diarization" && "Диаризация"}
+                          {task.lastStage === "transcribing" && "Транскрибация"}
+                          {task.lastStage === "saving_result" && "Сохранение"}
+                          {task.lastStage && !["loading_audio", "diarization", "transcribing", "saving_result"].includes(task.lastStage) && task.lastStage}
+                        </span>
+                        <span>{Math.round(task.progressPct)}%</span>
+                      </div>
                       <div className="h-1.5 w-full rounded-full bg-gray-800">
                         <div
                           className="h-1.5 rounded-full bg-indigo-500 transition-all duration-500"
                           style={{ width: `${Math.min(100, task.progressPct)}%` }}
                         />
                       </div>
+                      {task.durationSeconds != null && task.durationSeconds > 0 && (
+                        <p className="text-xs text-gray-500 mt-1">
+                          Длительность: {(task.durationSeconds / 60).toFixed(1)} мин
+                        </p>
+                      )}
                     </div>
                   )}
 

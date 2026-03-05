@@ -42,6 +42,13 @@ export class TaskResponseDto extends OmitType(TaskBaseDto, [] as const) {
   progressPct?: number;
 
   @ApiPropertyOptional({
+    description:
+      'Текущий этап обработки: loading_audio, diarization, transcribing, saving_result',
+    example: 'transcribing',
+  })
+  lastStage?: string;
+
+  @ApiPropertyOptional({
     description: 'Сообщение об ошибке, если статус FAILED',
   })
   errorMessage?: string;

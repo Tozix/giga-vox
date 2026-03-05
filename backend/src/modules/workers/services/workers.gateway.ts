@@ -168,6 +168,7 @@ export class WorkersGateway
         data.task_id,
         data.progress_pct,
         data.stage,
+        data.duration_seconds,
       );
     }
   }

@@ -416,7 +416,14 @@ export const TranscriptionPage = () => {
                   </div>
                   {task.progressPct != null && task.status === "PROCESSING" && (
                     <div className="mt-2">
-                      <div className="flex justify-end text-xs text-gray-500 mb-1">
+                      <div className="flex justify-between items-center text-xs text-gray-500 mb-1">
+                        <span>
+                          {task.lastStage === "loading_audio" && "Загрузка аудио"}
+                          {task.lastStage === "diarization" && "Диаризация"}
+                          {task.lastStage === "transcribing" && "Транскрибация"}
+                          {task.lastStage === "saving_result" && "Сохранение"}
+                          {task.lastStage && !["loading_audio", "diarization", "transcribing", "saving_result"].includes(task.lastStage) && task.lastStage}
+                        </span>
                         <span>{Math.round(task.progressPct)}%</span>
                       </div>
                       <div className="h-1.5 w-full rounded-full bg-gray-900">
@@ -425,6 +432,11 @@ export const TranscriptionPage = () => {
                           style={{ width: `${task.progressPct}%` }}
                         />
                       </div>
+                      {task.durationSeconds != null && task.durationSeconds > 0 && (
+                        <p className="text-xs text-gray-500 mt-1">
+                          Длительность: {(task.durationSeconds / 60).toFixed(1)} мин
+                        </p>
+                      )}
                     </div>
                   )}
                 </div>

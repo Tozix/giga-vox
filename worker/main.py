@@ -306,7 +306,7 @@ def _worker_loop():
     asyncio.set_event_loop(loop)
 
     async def process_one(offer: TaskOfferPayload):
-        async def progress_cb(pct: float, stage: str):
+        async def progress_cb(pct: float, stage: str, **kwargs: Any):
             if _is_cancelled(offer.task_id):
                 raise asyncio.CancelledError()
             p = TaskProgressPayload(
@@ -314,8 +314,9 @@ def _worker_loop():
                 attempt=offer.attempt,
                 progress_pct=pct,
                 stage=stage,
+                duration_seconds=kwargs.get("duration_seconds"),
             )
-            out_queue.put(("progress", p.model_dump()))
+            out_queue.put(("progress", p.model_dump(exclude_none=True)))
 
         try:
             result = await execute_transcription(

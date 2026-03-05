@@ -67,6 +67,7 @@ class TaskProgressPayload(BaseModel):
     attempt: int
     progress_pct: float = 0.0
     stage: str = ""
+    duration_seconds: Optional[float] = None
 
 
 class TaskResultPayload(BaseModel):

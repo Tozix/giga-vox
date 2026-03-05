@@ -251,14 +251,21 @@ export class TasksService {
   /**
    * Обновляет прогресс выполнения задачи
    */
-  async updateProgress(taskId: string, progress: number, stage?: string) {
+  async updateProgress(
+    taskId: string,
+    progress: number,
+    stage?: string,
+    durationSeconds?: number,
+  ) {
+    const data: { progressPct: number; lastStage?: string; lastHeartbeatAt: Date; durationSeconds?: number } = {
+      progressPct: progress,
+      lastHeartbeatAt: new Date(),
+    };
+    if (stage !== undefined) data.lastStage = stage;
+    if (durationSeconds !== undefined) data.durationSeconds = durationSeconds;
     return this.prisma.transcriptionTask.update({
       where: { taskId },
-      data: {
-        progressPct: progress,
-        lastStage: stage,
-        lastHeartbeatAt: new Date(),
-      },
+      data,
     });
   }
 

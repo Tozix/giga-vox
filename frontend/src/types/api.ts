@@ -72,6 +72,7 @@ export interface TaskResponse {
   createdAt: string
   completedAt?: string | null
   progressPct?: number | null
+  lastStage?: string | null
   errorMessage?: string | null
   audioUrl?: string | null
   filePath?: string | null
