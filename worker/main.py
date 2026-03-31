@@ -104,7 +104,6 @@ sio = socketio.AsyncClient(
     reconnection_delay=5,
     logger=False,
     engineio_logger=False,
-    max_http_buffer_size=100 * 1024 * 1024,  # 100MB для больших результатов
 )
 
 
