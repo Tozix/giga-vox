@@ -136,6 +136,19 @@ async def close_models():
         _speaker_diarizer = None
 
 
+def _has_overlapping_segments(segments: list) -> bool:
+    """Проверяет, есть ли перекрывающиеся сегменты (стерео-сплит случай)."""
+    if len(segments) < 2:
+        return False
+    sorted_segs = sorted(segments, key=lambda x: x["start"])
+    for i in range(1, len(sorted_segs)):
+        prev_end = float(sorted_segs[i - 1]["end"])
+        curr_start = float(sorted_segs[i]["start"])
+        if curr_start < prev_end:
+            return True
+    return False
+
+
 def _make_transcribe_progress_cb(
     progress_callback: Optional[Callable[..., Coroutine[Any, Any, None]]],
     duration_seconds: Optional[float],
@@ -270,7 +283,10 @@ async def execute_transcription(
                         )
                         > 60.0
                     )
-                    if single_long:
+                    # Stereo split: сегменты перекрываются (L и R каналы с одинаковыми таймкодами)
+                    # — транскрибируем целиком, потом назначаем спикеров
+                    has_overlap = _has_overlapping_segments(diarization_segments)
+                    if single_long or has_overlap:
                         result = await transcriber.transcribe(
                             local_file_path,
                             punctuation_mode=punctuation_mode,
