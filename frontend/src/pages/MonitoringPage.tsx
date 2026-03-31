@@ -112,7 +112,9 @@ export const MonitoringPage = () => {
       setQueueState(queue.nodes)
       setError('')
     } catch (e: any) {
-      setError(e.response?.data?.message || 'Ошибка загрузки данных')
+      const msg = e.response?.data?.message || e.message || 'Ошибка загрузки'
+      setError(msg)
+      console.warn('Monitoring fetch error:', msg)
     } finally {
       setLoading(false)
     }
