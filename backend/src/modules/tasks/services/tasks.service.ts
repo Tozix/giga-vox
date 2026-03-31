@@ -34,19 +34,35 @@ export class TasksService {
     this.logger.log(`Создание задачи: ${taskId}, audioUrl=${dto.audioUrl || '-'}, filePath=${filePath || '-'}`);
 
     if (dto.audioUrl || filePath) {
-      const existing = await this.prisma.transcriptionTask.findFirst({
-        where: {
-          OR: [
-            dto.audioUrl ? { audioUrl: dto.audioUrl } : undefined,
-            filePath ? { filePath: filePath } : undefined,
-          ].filter(Boolean),
-          status: { in: [TaskStatus.PENDING, TaskStatus.PROCESSING] },
-          createdAt: { gt: new Date(Date.now() - 60000) },
-        },
-      });
-      if (existing) {
-        this.logger.warn(`Дубликат отклонён: задача ${existing.taskId} уже в очереди/обработке`);
-        throw new Error(`Задача с таким файлом уже выполняется: ${existing.taskId}`);
+      const recentWindow = new Date(Date.now() - 60000);
+      const statusFilter = { in: [TaskStatus.PENDING, TaskStatus.PROCESSING] };
+      let duplicateTaskId: string | null = null;
+
+      if (dto.audioUrl) {
+        const existing = await this.prisma.transcriptionTask.findFirst({
+          where: {
+            audioUrl: dto.audioUrl,
+            status: statusFilter,
+            createdAt: { gt: recentWindow },
+          },
+        });
+        if (existing) duplicateTaskId = existing.taskId;
+      }
+
+      if (!duplicateTaskId && filePath) {
+        const existing = await this.prisma.transcriptionTask.findFirst({
+          where: {
+            filePath,
+            status: statusFilter,
+            createdAt: { gt: recentWindow },
+          },
+        });
+        if (existing) duplicateTaskId = existing.taskId;
+      }
+
+      if (duplicateTaskId) {
+        this.logger.warn(`Дубликат отклонён: задача ${duplicateTaskId} уже в очереди/обработке`);
+        throw new Error(`Задача с таким файлом уже выполняется: ${duplicateTaskId}`);
       }
     }
 
