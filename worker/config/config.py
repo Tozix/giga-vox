@@ -65,7 +65,7 @@ class Config:
     MAX_SEGMENT_LEN = int(os.getenv("MAX_SEGMENT_LEN", "60000"))
     USE_SEGMENT_DELIMITERS = str_to_bool(os.getenv("USE_SEGMENT_DELIMITERS", "False"))
     USE_FP16 = str_to_bool(os.getenv("USE_FP16", "False"))
-    CONCURRENT_TASKS = int(os.getenv("CONCURRENT_TASKS", "4"))
+    CONCURRENT_TASKS = int(os.getenv("CONCURRENT_TASKS", "1"))
     USE_VAD_ONNX = str_to_bool(os.getenv("USE_VAD_ONNX", "True"))
     VAD_MERGE_GAP_MS = int(os.getenv("VAD_MERGE_GAP_MS", "500"))
     # TORCH_NUM_THREADS: 0 = использовать все доступные CPU (рекомендуется для senko на многопроцессорном сервере)

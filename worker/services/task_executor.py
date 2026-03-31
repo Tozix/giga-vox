@@ -69,14 +69,11 @@ def init_torch():
 async def _get_or_load_transcriber(model_type: str) -> AudioTranscriberGigaAM:
     with _transcribers_lock:
         if model_type in _transcribers:
-            existing = _transcribers[model_type]
-            if existing is not None:
-                return existing
-        # Загрузка под lock - другие потоки ждут (10-30 сек, редко)
-        logger.info(f"Загрузка модели {model_type} (первый вызов)...")
-        t = await asyncio.get_event_loop().run_in_executor(
-            None, lambda: AudioTranscriberGigaAM(config, model_type=model_type)
-        )
+            return _transcribers[model_type]
+    t = await asyncio.get_event_loop().run_in_executor(
+        None, lambda: AudioTranscriberGigaAM(config, model_type=model_type)
+    )
+    with _transcribers_lock:
         _transcribers[model_type] = t
     logger.info(f"Модель {model_type} загружена и кэширована")
     return t
@@ -87,12 +84,10 @@ async def _get_or_load_diarizer() -> SpeakerDiarizationService:
     with _speaker_diarizer_lock:
         if _speaker_diarizer is not None:
             return _speaker_diarizer
-        logger.info(
-            "Загрузка сервиса диаризации senko (первый вызов, возможна задержка ~60с)..."
-        )
-        d = await asyncio.get_event_loop().run_in_executor(
-            None, SpeakerDiarizationService, config
-        )
+    d = await asyncio.get_event_loop().run_in_executor(
+        None, SpeakerDiarizationService, config
+    )
+    with _speaker_diarizer_lock:
         _speaker_diarizer = d
     logger.info("Сервис диаризации senko загружен")
     return d

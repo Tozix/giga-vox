@@ -92,6 +92,7 @@ _cancelled_tasks: Set[str] = set()
 _cancelled_lock = threading.Lock()
 
 _shutdown_event = threading.Event()
+_worker_ready = threading.Event()  # блокирует приём задач до завершения preload
 
 # Буфер результатов при разрыве соединения
 _pending_results: List[Dict[str, Any]] = []
@@ -186,6 +187,23 @@ async def disconnect():
 async def on_task_offer(data: Dict[str, Any]):
     """Принимаем задачу и кладём в очередь воркеру. Сокет-поток не блокируется."""
     global _active_jobs, _running_tasks
+
+    if not _worker_ready.is_set():
+        logger.info(f"Задача отклонена: воркер ещё инициализируется")
+        try:
+            await sio.emit(
+                "task_reject",
+                TaskRejectPayload(
+                    task_id=data.get("task_id", "unknown"),
+                    attempt=data.get("attempt", 0),
+                    reason="worker initializing",
+                ).model_dump(),
+                namespace="/ws/node",
+            )
+        except Exception:
+            pass
+        return
+
     try:
         offer = TaskOfferPayload.model_validate(data)
     except Exception as e:
@@ -323,7 +341,8 @@ async def _socket_loop():
 
 
 def _worker_loop():
-    """Поток воркера: забирает задачи из offer_queue и выполняет транскрипцию (блокирующе)."""
+    """Поток воркера: забирает задачи из offer_queue и выполняет транскрибцию (блокирующе)."""
+    _worker_ready.clear()  # сброс готовности при рестарте
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
 
@@ -409,6 +428,8 @@ def _worker_loop():
 
     async def worker_coro():
         await preload_models()
+        _worker_ready.set()
+        logger.info("Worker ready: модели загружены, приём задач открыт")
         max_workers = max(1, int(config.CONCURRENT_TASKS))
         thread_pool = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
         task_futures: Set[concurrent.futures.Future] = set()
