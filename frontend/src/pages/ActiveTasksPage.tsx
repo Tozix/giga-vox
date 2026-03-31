@@ -169,11 +169,15 @@ export const ActiveTasksPage = () => {
                         {task.status === 'COMPLETED' && 'Завершено'}
                         {task.status === 'FAILED' && 'Ошибка'}
                       </p>
-                      {task.status === 'PROCESSING' && task.startedAt && (
+                      {task.status === 'PROCESSING' && task.startedAt ? (
                         <p className="text-xs text-indigo-400 mt-0.5">
                           В работе: {formatDuration(now - new Date(task.startedAt).getTime())}
                         </p>
-                      )}
+                      ) : task.status === 'COMPLETED' && task.processingTime ? (
+                        <p className="text-xs text-emerald-400 mt-0.5">
+                          Обработано: {formatDuration(task.processingTime * 1000)}
+                        </p>
+                      ) : null}
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
                       {task.assignedNodeId && (

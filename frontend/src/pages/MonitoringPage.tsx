@@ -502,7 +502,7 @@ export const MonitoringPage = () => {
               <tbody className="divide-y divide-gray-800">
                 {filteredTasks.map((task) => {
                   const s = STATUS_COLORS[task.status]
-                  const elapsed = task.startedAt ? now - new Date(task.startedAt).getTime() : 0
+                  const elapsed = task.startedAt && task.status === 'PROCESSING' ? now - new Date(task.startedAt).getTime() : 0
                   const isProcessing = task.status === 'PROCESSING'
 
                   return (
