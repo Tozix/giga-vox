@@ -400,15 +400,33 @@ def _worker_loop():
 
     async def worker_coro():
         await preload_models()
-        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        max_workers = max(1, int(config.CONCURRENT_TASKS))
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
+        task_semaphore = asyncio.Semaphore(max_workers)
+
+        async def process_with_semaphore(offer):
+            async with task_semaphore:
+                await process_one(offer)
+
+        active_tasks = set()
+
         while not _shutdown_event.is_set():
             try:
-                offer = await loop.run_in_executor(executor, offer_queue.get)
+                offer = await asyncio.wait_for(
+                    loop.run_in_executor(executor, offer_queue.get), timeout=1.0
+                )
+            except asyncio.TimeoutError:
+                continue
             except Exception:
                 break
             if offer is None:
                 break
-            await process_one(offer)
+            task = asyncio.create_task(process_with_semaphore(offer))
+            active_tasks.add(task)
+            task.add_done_callback(active_tasks.discard)
+
+        if active_tasks:
+            await asyncio.gather(*active_tasks, return_exceptions=True)
 
     try:
         loop.run_until_complete(worker_coro())
