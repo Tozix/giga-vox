@@ -22,6 +22,8 @@ export class TaskScheduler {
     { nodeId: string; offeredAt: number }
   >();
   private static readonly OFFER_TTL_MS = 30_000;
+  /** mutex для предотвращения race condition при параллельной диспетчеризации */
+  private dispatchInProgress = false;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -49,22 +51,31 @@ export class TaskScheduler {
   }
 
   async dispatchPendingTasks() {
-    const connectedIds = this.workersGateway.getConnectedNodeIds();
-    const pendingTasks = await this.prisma.transcriptionTask.findMany({
-      where: { status: TaskStatus.PENDING },
-      take: 10,
-    });
+    if (this.dispatchInProgress) {
+      this.logger.debug('Диспетчеризация уже выполняется, пропускаем');
+      return;
+    }
+    this.dispatchInProgress = true;
+    try {
+      const connectedIds = this.workersGateway.getConnectedNodeIds();
+      const pendingTasks = await this.prisma.transcriptionTask.findMany({
+        where: { status: TaskStatus.PENDING },
+        take: 10,
+      });
 
-    const now = Date.now();
-    for (const task of pendingTasks) {
-      const offered = this.offeredMap.get(task.taskId);
-      if (offered && now - offered.offeredAt < TaskScheduler.OFFER_TTL_MS) {
-        continue;
+      const now = Date.now();
+      for (const task of pendingTasks) {
+        const offered = this.offeredMap.get(task.taskId);
+        if (offered && now - offered.offeredAt < TaskScheduler.OFFER_TTL_MS) {
+          continue;
+        }
+        if (offered) {
+          this.offeredMap.delete(task.taskId);
+        }
+        await this.dispatchTask(task, connectedIds);
       }
-      if (offered) {
-        this.offeredMap.delete(task.taskId);
-      }
-      await this.dispatchTask(task, connectedIds);
+    } finally {
+      this.dispatchInProgress = false;
     }
   }
 
