@@ -189,7 +189,6 @@ async def on_task_offer(data: Dict[str, Any]):
     global _active_jobs, _running_tasks
 
     if not _worker_ready.is_set():
-        logger.info(f"Задача отклонена: воркер ещё инициализируется")
         try:
             await sio.emit(
                 "task_reject",

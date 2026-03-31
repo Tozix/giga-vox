@@ -575,7 +575,7 @@ class AudioTranscriberGigaAM:
                     raw_parts.append(turn_raw)
                     normalized_parts.append(turn_text)
                     processed_count += 1
-                    if processed_count % 10 == 0 or processed_count == total_segments:
+                    if processed_count % 3 == 0 or processed_count == total_segments:
                         self.logger.info(
                             f"Транскрибация: {processed_count}/{total_segments} сегментов ({processed_count * 100 // total_segments}%)"
                         )
