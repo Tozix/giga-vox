@@ -301,7 +301,8 @@ class AudioTranscriberGigaAM:
         text = ""
 
         try:
-            self.logger.debug(f"{log_prefix} Начало обработки")
+            if segment_num % 10 == 1 or segment_num == total_segments:
+                self.logger.info(f"{log_prefix} Обработка...")
 
             samples = torch.tensor(segment.get_array_of_samples(), dtype=torch.float32)
             if segment.channels > 1:
@@ -566,6 +567,10 @@ class AudioTranscriberGigaAM:
                     raw_parts.append(turn_raw)
                     normalized_parts.append(turn_text)
                     processed_count += 1
+                    if processed_count % 10 == 0 or processed_count == total_segments:
+                        self.logger.info(
+                            f"Транскрибация: {processed_count}/{total_segments} сегментов ({processed_count * 100 // total_segments}%)"
+                        )
                     if progress_callback:
                         await progress_callback(processed_count, total_segments)
 

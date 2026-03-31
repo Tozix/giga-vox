@@ -195,9 +195,6 @@ async def on_task_offer(data: Dict[str, Any]):
 
     with _socket_state_lock:
         if _active_jobs >= config.NODE_MAX_QUEUE:
-            logger.debug(
-                f"Задача {offer.task_id} отклонена: очередь полна ({_active_jobs}/{config.NODE_MAX_QUEUE})"
-            )
             try:
                 await sio.emit(
                     "task_reject",
