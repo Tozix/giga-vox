@@ -139,6 +139,13 @@ class ApiService {
     return res.data
   }
 
+  async getAllTasks(page = 1, limit = 100, status?: string): Promise<TasksPaginateResponse> {
+    const res = await this.api.get<TasksPaginateResponse>('/api/v1/transcription/all', {
+      params: { page, limit, ...(status ? { status } : {}) },
+    })
+    return res.data
+  }
+
   // ── Workers ───────────────────────────────────────────
   async getWorkers(): Promise<WorkersPaginateResponse> {
     const res = await this.api.get<WorkersPaginateResponse>('/api/v1/workers')

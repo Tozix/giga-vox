@@ -385,4 +385,29 @@ export class TasksController {
     const stats = await this.tasksService.getStatistics();
     return Object.assign(new TaskStatsResponseDto(), stats);
   }
+
+  /**
+   * Получить все задачи для мониторинга (без фильтра по токену)
+   */
+  @Get('all')
+  @ApiOperation({
+    summary: 'Все задачи для мониторинга',
+    description: 'Возвращает все задачи в системе с пагинацией. Без фильтра по токену.',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'Список всех задач',
+    type: TasksPaginateDto,
+  })
+  async getAllTasks(@Query() filters: FiltersDto): Promise<TasksPaginateDto> {
+    const { tasks, total } = await this.tasksService.getAllTasksForMonitoring(filters);
+    return {
+      data: tasks.map((t) => ({
+        ...t,
+        tokenName: t.token?.name,
+        tokenValue: t.token?.token ? `${t.token.token.slice(0, 8)}...` : null,
+      })) as any,
+      total,
+    };
+  }
 }

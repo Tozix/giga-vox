@@ -25,7 +25,11 @@ export class TasksService {
   /**
    * Создает новую задачу на транскрибацию
    */
-  async create(dto: CreateTaskDto, tokenId: string | number | null | undefined, filePath?: string) {
+  async create(
+    dto: CreateTaskDto,
+    tokenId: string | number | null | undefined,
+    filePath?: string,
+  ) {
     const taskId = uuidv4();
     this.logger.log(`Создание задачи: ${taskId}`);
 
@@ -44,19 +48,21 @@ export class TasksService {
       }
     }
 
-    return this.prisma.transcriptionTask.create({
-      data: {
-        taskId,
-        tokenId: resolvedTokenId,
-        status: TaskStatus.PENDING,
-        audioUrl: dto.audioUrl,
-        filePath,
-        taskParams: dto as any,
-      },
-    }).then((task) => {
-      this.eventEmitter.emit(TASK_CREATED, { taskId: task.taskId });
-      return task;
-    });
+    return this.prisma.transcriptionTask
+      .create({
+        data: {
+          taskId,
+          tokenId: resolvedTokenId,
+          status: TaskStatus.PENDING,
+          audioUrl: dto.audioUrl,
+          filePath,
+          taskParams: dto as any,
+        },
+      })
+      .then((task) => {
+        this.eventEmitter.emit(TASK_CREATED, { taskId: task.taskId });
+        return task;
+      });
   }
 
   /**
@@ -110,7 +116,7 @@ export class TasksService {
   }
 
   /**
-   * Сбрасывает в PENDING задачи, которые «зависли» (PROCESSING/ASSIGNED), 
+   * Сбрасывает в PENDING задачи, которые «зависли» (PROCESSING/ASSIGNED),
    * если их исполнитель (assignedNodeId) не в списке онлайн-нод.
    */
   async recoverStuckTasks(onlineNodeIds: string[]) {
@@ -196,10 +202,13 @@ export class TasksService {
     const skip = (page - 1) * limit;
     const validStatuses = Object.values(TaskStatus);
     const statusList: TaskStatus[] =
-      status?.trim()
+      status
+        ?.trim()
         ?.split(',')
         .map((s) => s.trim().toUpperCase())
-        .filter((s): s is TaskStatus => validStatuses.includes(s as TaskStatus)) ?? [];
+        .filter((s): s is TaskStatus =>
+          validStatuses.includes(s as TaskStatus),
+        ) ?? [];
     const where = {
       tokenId,
       ...(search
@@ -249,6 +258,41 @@ export class TasksService {
   }
 
   /**
+   * Получить все задачи без фильтра по токену (для мониторинга)
+   */
+  async getAllTasksForMonitoring(filters: FiltersDto) {
+    const { page = 1, limit = 100, status } = filters;
+    const skip = (page - 1) * limit;
+    const validStatuses = Object.values(TaskStatus);
+    const statusList: TaskStatus[] =
+      status
+        ?.trim()
+        ?.split(',')
+        .map((s) => s.trim().toUpperCase())
+        .filter((s): s is TaskStatus =>
+          validStatuses.includes(s as TaskStatus),
+        ) ?? [];
+    const where = {
+      ...(statusList.length > 0 ? { status: { in: statusList } } : {}),
+    };
+    const [tasks, total] = await Promise.all([
+      this.prisma.transcriptionTask.findMany({
+        where,
+        skip,
+        take: limit,
+        orderBy: { createdAt: 'desc' },
+        include: {
+          token: {
+            select: { name: true, token: true },
+          },
+        },
+      }),
+      this.prisma.transcriptionTask.count({ where }),
+    ]);
+    return { tasks, total };
+  }
+
+  /**
    * Обновляет прогресс выполнения задачи
    */
   async updateProgress(
@@ -257,7 +301,12 @@ export class TasksService {
     stage?: string,
     durationSeconds?: number,
   ) {
-    const data: { progressPct: number; lastStage?: string; lastHeartbeatAt: Date; durationSeconds?: number } = {
+    const data: {
+      progressPct: number;
+      lastStage?: string;
+      lastHeartbeatAt: Date;
+      durationSeconds?: number;
+    } = {
       progressPct: progress,
       lastHeartbeatAt: new Date(),
     };

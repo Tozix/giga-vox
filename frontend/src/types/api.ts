@@ -84,6 +84,8 @@ export interface TaskResponse {
   textLength?: number | null
   taskParams?: CreateTaskRequest | null
   extendedResult?: ExtendedResult | null
+  tokenName?: string | null
+  tokenValue?: string | null
 }
 
 export interface TasksPaginateResponse {
