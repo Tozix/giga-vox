@@ -185,28 +185,26 @@ async def _transcribe_stereo_split(
                     progress_callback, duration_seconds, 35.0, 90.0
                 ),
             )
-            # Назначаем всех SPEAKER 1
-            assigned = []
-            for seg in result.get("segments", []):
-                text = (seg.get("text") or "").strip()
-                if not text:
-                    continue
-                assigned.append(
-                    {
-                        "start": round(float(seg["start"]), 3),
-                        "end": round(float(seg["end"]), 3),
-                        "text": text,
-                        "speaker_id": 1,
-                        "speaker": "SPEAKER 1",
-                    }
-                )
+            # Используем сегменты диаризации для назначения спикеров
+            # (senko уже определил L=спикер 1, R=спикер 2 по времени)
+            asr_segments = result.get("segments", [])
+            assigned_segments = diarizer.assign_speakers_to_asr_segments(
+                asr_segments, diarization_segments
+            )
+            raw_text = result.get("raw_text", "")
+            normalized_text = result.get("transcriptText", "")
+            output_variants = diarizer.build_output_variants(
+                assigned_segments=assigned_segments,
+                raw_text=raw_text,
+                normalized_text=normalized_text,
+            )
             return {
-                "transcriptText": result.get("transcriptText", ""),
-                "raw_text": result.get("raw_text", ""),
+                "transcriptText": normalized_text,
+                "raw_text": raw_text,
                 "textLength": result.get("textLength", 0),
                 "processing_time": result.get("processing_time", 0),
                 "duration_seconds": duration_seconds,
-                "segments": assigned,
+                "segments": assigned_segments,
             }
         finally:
             try:
