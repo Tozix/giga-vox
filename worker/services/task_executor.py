@@ -3,6 +3,7 @@
 
 Не зависит от WS или API. Принимает параметры задачи, возвращает результат.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -10,10 +11,14 @@ import os
 import platform
 from typing import Any, Callable, Coroutine, Dict, Optional
 
+
 def _auto_numba_jit_guard() -> None:
     arch = platform.machine().lower()
-    if ("aarch64" in arch or "arm64" in arch) and os.environ.get("NUMBA_DISABLE_JIT") != "1":
+    if ("aarch64" in arch or "arm64" in arch) and os.environ.get(
+        "NUMBA_DISABLE_JIT"
+    ) != "1":
         os.environ["NUMBA_DISABLE_JIT"] = "1"
+
 
 _auto_numba_jit_guard()
 
@@ -38,9 +43,14 @@ def init_torch():
     """Настроить torch threads (вызвать один раз при старте процесса)."""
     if not torch.cuda.is_available():
         n_cpu = os.cpu_count() or 4
-        cpu_threads = config.TORCH_NUM_THREADS if config.TORCH_NUM_THREADS > 0 else n_cpu
+        cpu_threads = (
+            config.TORCH_NUM_THREADS if config.TORCH_NUM_THREADS > 0 else n_cpu
+        )
         torch.set_num_threads(cpu_threads)
-        if hasattr(torch, "set_num_interop_threads") and config.TORCH_NUM_INTEROP_THREADS is not None:
+        if (
+            hasattr(torch, "set_num_interop_threads")
+            and config.TORCH_NUM_INTEROP_THREADS is not None
+        ):
             torch.set_num_interop_threads(config.TORCH_NUM_INTEROP_THREADS)
         logger.info(f"PyTorch CPU threads: intra_op={cpu_threads}, cpu_count={n_cpu}")
 
@@ -50,7 +60,9 @@ async def _get_or_load_transcriber(model_type: str) -> AudioTranscriberGigaAM:
         if model_type in _transcribers:
             return _transcribers[model_type]
         loop = asyncio.get_event_loop()
-        t = await loop.run_in_executor(None, lambda: AudioTranscriberGigaAM(config, model_type=model_type))
+        t = await loop.run_in_executor(
+            None, lambda: AudioTranscriberGigaAM(config, model_type=model_type)
+        )
         _transcribers[model_type] = t
         logger.info(f"Модель {model_type} загружена и кэширована")
         return t
@@ -167,12 +179,24 @@ async def execute_transcription(
         except Exception as e:
             logger.warn(f"Не удалось получить длительность аудио: {e}")
         if progress_callback:
-            await progress_callback(5.0, "loading_audio", duration_seconds=duration_seconds)
+            await progress_callback(
+                5.0, "loading_audio", duration_seconds=duration_seconds
+            )
 
         diarization_enabled = bool(diarization_enabled)
-        speaker_mode = speaker_mode if speaker_mode in ("fixed_2", "auto") else "fixed_2"
-        num_speakers = num_speakers if num_speakers and num_speakers > 0 else (2 if speaker_mode == "fixed_2" else None)
-        max_speakers = max_speakers if max_speakers and max_speakers > 0 else config.DIARIZATION_MAX_SPEAKERS
+        speaker_mode = (
+            speaker_mode if speaker_mode in ("fixed_2", "auto") else "fixed_2"
+        )
+        num_speakers = (
+            num_speakers
+            if num_speakers and num_speakers > 0
+            else (2 if speaker_mode == "fixed_2" else None)
+        )
+        max_speakers = (
+            max_speakers
+            if max_speakers and max_speakers > 0
+            else config.DIARIZATION_MAX_SPEAKERS
+        )
 
         diarization_segments = []
         assigned_segments = []
@@ -185,7 +209,9 @@ async def execute_transcription(
         if diarization_enabled:
             try:
                 if progress_callback:
-                    await progress_callback(5.0, "diarization", duration_seconds=duration_seconds)
+                    await progress_callback(
+                        5.0, "diarization", duration_seconds=duration_seconds
+                    )
                 diarizer = await _get_or_load_diarizer()
                 diarization_segments = diarizer.diarize(
                     local_file_path,
@@ -194,23 +220,33 @@ async def execute_transcription(
                     max_speakers=max_speakers,
                 )
                 if progress_callback:
-                    await progress_callback(35.0, "transcribing", duration_seconds=duration_seconds)
+                    await progress_callback(
+                        35.0, "transcribing", duration_seconds=duration_seconds
+                    )
                 if diarization_segments:
                     # Один длинный сегмент = один спикер: используем сегментацию ASR для вывода (удобнее, чем один блок на всё время).
                     single_long = (
                         len(diarization_segments) == 1
-                        and (float(diarization_segments[0].get("end", 0)) - float(diarization_segments[0].get("start", 0))) > 60.0
+                        and (
+                            float(diarization_segments[0].get("end", 0))
+                            - float(diarization_segments[0].get("start", 0))
+                        )
+                        > 60.0
                     )
                     if single_long:
                         result = await transcriber.transcribe(
                             local_file_path,
                             punctuation_mode=punctuation_mode,
-                            progress_callback=_make_transcribe_progress_cb(progress_callback, duration_seconds, 35.0, 90.0),
+                            progress_callback=_make_transcribe_progress_cb(
+                                progress_callback, duration_seconds, 35.0, 90.0
+                            ),
                         )
                         raw_text = result.get("raw_text", "")
                         normalized_text = result.get("transcriptText", "")
                         asr_segments = result.get("segments", [])
-                        assigned_segments = diarizer.assign_speakers_to_asr_segments(asr_segments, [])
+                        assigned_segments = diarizer.assign_speakers_to_asr_segments(
+                            asr_segments, []
+                        )
                         output_variants = diarizer.build_output_variants(
                             assigned_segments=assigned_segments,
                             raw_text=raw_text,
@@ -221,12 +257,16 @@ async def execute_transcription(
                             local_file_path,
                             diarization_segments,
                             punctuation_mode=punctuation_mode,
-                            progress_callback=_make_transcribe_progress_cb(progress_callback, duration_seconds, 35.0, 90.0),
+                            progress_callback=_make_transcribe_progress_cb(
+                                progress_callback, duration_seconds, 35.0, 90.0
+                            ),
                         )
                         raw_text = result.get("raw_text", "")
                         normalized_text = result.get("transcriptText", "")
                         asr_segments = result.get("segments", [])
-                        assigned_segments = diarizer.assign_speakers_to_asr_segments(asr_segments, diarization_segments)
+                        assigned_segments = diarizer.assign_speakers_to_asr_segments(
+                            asr_segments, diarization_segments
+                        )
                         output_variants = diarizer.build_output_variants(
                             assigned_segments=assigned_segments,
                             raw_text=raw_text,
@@ -236,13 +276,19 @@ async def execute_transcription(
                     result = await transcriber.transcribe(
                         local_file_path,
                         punctuation_mode=punctuation_mode,
-                        progress_callback=_make_transcribe_progress_cb(progress_callback, duration_seconds, 35.0, 90.0),
+                        progress_callback=_make_transcribe_progress_cb(
+                            progress_callback, duration_seconds, 35.0, 90.0
+                        ),
                     )
                     raw_text = result.get("raw_text", "")
                     normalized_text = result.get("transcriptText", "")
                     asr_segments = result.get("segments", [])
-                    output_variants = SpeakerDiarizationService.build_output_variants_fallback(
-                        asr_segments, raw_text, normalized_text,
+                    output_variants = (
+                        SpeakerDiarizationService.build_output_variants_fallback(
+                            asr_segments,
+                            raw_text,
+                            normalized_text,
+                        )
                     )
             except Exception as diarization_error:
                 diarization_fallback_reason = f"senko error={diarization_error!s}"
@@ -250,43 +296,56 @@ async def execute_transcription(
                 result = await transcriber.transcribe(
                     local_file_path,
                     punctuation_mode=punctuation_mode,
-                    progress_callback=_make_transcribe_progress_cb(progress_callback, duration_seconds, 35.0, 90.0),
+                    progress_callback=_make_transcribe_progress_cb(
+                        progress_callback, duration_seconds, 35.0, 90.0
+                    ),
                 )
                 raw_text = result.get("raw_text", "")
                 normalized_text = result.get("transcriptText", "")
                 asr_segments = result.get("segments", [])
-                output_variants = SpeakerDiarizationService.build_output_variants_fallback(
-                    asr_segments, raw_text, normalized_text,
+                output_variants = (
+                    SpeakerDiarizationService.build_output_variants_fallback(
+                        asr_segments,
+                        raw_text,
+                        normalized_text,
+                    )
                 )
         else:
             if progress_callback:
-                await progress_callback(35.0, "transcribing", duration_seconds=duration_seconds)
+                await progress_callback(
+                    35.0, "transcribing", duration_seconds=duration_seconds
+                )
             result = await transcriber.transcribe(
                 local_file_path,
                 punctuation_mode=punctuation_mode,
-                progress_callback=_make_transcribe_progress_cb(progress_callback, duration_seconds, 35.0, 90.0),
+                progress_callback=_make_transcribe_progress_cb(
+                    progress_callback, duration_seconds, 35.0, 90.0
+                ),
             )
             raw_text = result.get("raw_text", "")
             normalized_text = result.get("transcriptText", "")
             asr_segments = result.get("segments", [])
             output_variants = SpeakerDiarizationService.build_output_variants_fallback(
-                asr_segments, raw_text, normalized_text,
+                asr_segments,
+                raw_text,
+                normalized_text,
             )
-
-        if progress_callback:
-            await progress_callback(90.0, "saving_result", duration_seconds=duration_seconds)
 
         extended_result = {
             "raw_text": raw_text,
             "normalized_text": normalized_text,
             "speaker_text": output_variants.get("speaker_text", ""),
-            "speaker_text_with_timestamps": output_variants.get("speaker_text_with_timestamps", ""),
+            "speaker_text_with_timestamps": output_variants.get(
+                "speaker_text_with_timestamps", ""
+            ),
             "segments": output_variants.get("segments", []),
             "variants": output_variants.get("variants", {}),
             "diarization": {
                 "enabled": diarization_enabled,
                 "backend": "senko" if diarization_enabled else None,
-                "pipeline": "diarization_first" if diarization_enabled and not diarization_fallback_reason else "asr_first",
+                "pipeline": "diarization_first"
+                if diarization_enabled and not diarization_fallback_reason
+                else "asr_first",
                 "mode": speaker_mode,
                 "num_speakers": num_speakers,
                 "max_speakers": max_speakers,
@@ -295,6 +354,18 @@ async def execute_transcription(
                 "fallback_reason": diarization_fallback_reason,
             },
         }
+
+        import sys
+
+        result_size = sys.getsizeof(str(extended_result))
+        logger.info(
+            f"Результат построен: size={result_size / 1024:.1f}KB, segments={len(output_variants.get('segments', []))}"
+        )
+
+        if progress_callback:
+            await progress_callback(
+                95.0, "saving_result", duration_seconds=duration_seconds
+            )
 
         return {
             "transcript_text": normalized_text,

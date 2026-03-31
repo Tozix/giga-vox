@@ -104,6 +104,7 @@ sio = socketio.AsyncClient(
     reconnection_delay=5,
     logger=False,
     engineio_logger=False,
+    max_http_buffer_size=100 * 1024 * 1024,  # 100MB для больших результатов
 )
 
 
@@ -263,6 +264,12 @@ async def _bridge_worker_output(loop: asyncio.AbstractEventLoop):
             except Exception:
                 pass
         elif kind == "result":
+            import sys
+
+            payload_size = sys.getsizeof(str(payload))
+            logger.info(
+                f"Отправка результата {task_id} размером {payload_size / 1024:.1f}KB"
+            )
             success = await _emit_with_ack("task_result", payload)
             with _socket_state_lock:
                 _active_jobs = max(0, _active_jobs - 1)

@@ -29,10 +29,9 @@ import { WorkersService } from './workers.service';
     origin: '*',
   },
   namespace: 'ws/node',
-  // Воркер может надолго блокировать event loop (диаризация), не успевая отвечать на ping.
-  // У воркера сокет вынесен в отдельный поток, но на всякий случай ставим большой таймаут.
   pingTimeout: 600_000, // 10 минут
   pingInterval: 25_000, // 25 сек
+  maxHttpBufferSize: 100 * 1024 * 1024, // 100MB для больших результатов транскрибации
 })
 export class WorkersGateway
   implements OnGatewayConnection, OnGatewayDisconnect, OnModuleInit

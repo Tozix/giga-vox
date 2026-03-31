@@ -192,6 +192,7 @@ export const TranscriptionPage = () => {
   // Ref for holding all active intervals
   const pollingRefs = useRef<Record<string, number>>({});
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const submitGuardRef = useRef(false);
 
   useEffect(() => {
     return () => {
@@ -237,6 +238,12 @@ export const TranscriptionPage = () => {
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+
+    if (submitGuardRef.current) {
+      return;
+    }
+    submitGuardRef.current = true;
+
     setError("");
     setLoading(true);
     setTasks([]);
@@ -309,6 +316,7 @@ export const TranscriptionPage = () => {
       setError(err.response?.data?.message || "Ошибка отправки задачи");
     } finally {
       setLoading(false);
+      submitGuardRef.current = false;
     }
   };
 

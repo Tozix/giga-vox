@@ -31,7 +31,20 @@ export class TasksService {
     filePath?: string,
   ) {
     const taskId = uuidv4();
-    this.logger.log(`Создание задачи: ${taskId}`);
+    this.logger.log(`Создание задачи: ${taskId}, audioUrl=${dto.audioUrl || '-'}, filePath=${filePath || '-'}`);
+
+    if (dto.audioUrl) {
+      const existing = await this.prisma.transcriptionTask.findFirst({
+        where: {
+          audioUrl: dto.audioUrl,
+          status: { in: [TaskStatus.PENDING, TaskStatus.PROCESSING] },
+          createdAt: { gt: new Date(Date.now() - 60000) },
+        },
+      });
+      if (existing) {
+        this.logger.warn(`Возможный дубликат: задача ${existing.taskId} с тем же audioUrl уже существует (статус=${existing.status})`);
+      }
+    }
 
     let resolvedTokenId: string | null = null;
     if (tokenId != null && tokenId !== '') {
