@@ -157,7 +157,9 @@ async def _transcribe_stereo_split(
     progress_callback,
     duration_seconds: float,
 ) -> Dict[str, Any]:
-    """Транскрибирует стерео-файл: L канал = спикер 1, R канал = спикер 2."""
+    """Транскрибирует стерео-файл: L канал = спикер 1, R канал = спикер 2.
+    Если каналы идентичны (корреляция > 0.95) — конвертирует в моно и транскрибирует один раз.
+    """
     import tempfile
     from pydub import AudioSegment
 
@@ -165,8 +167,57 @@ async def _transcribe_stereo_split(
     if audio.channels < 2:
         raise ValueError("Stereo split requires stereo audio")
 
-    left = audio.split_to_mono()[0].set_frame_rate(16000).set_channels(1)
-    right = audio.split_to_mono()[1].set_frame_rate(16000).set_channels(1)
+    # Проверяем, идентичны ли каналы
+    left = audio.split_to_mono()[0]
+    right = audio.split_to_mono()[1]
+
+    if _channels_are_identical(left, right):
+        logger.info("Stereo split: каналы идентичны, конвертация в моно...")
+        mono = left.set_frame_rate(16000).set_channels(1)
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
+            mono.export(f.name, format="wav")
+            mono_path = f.name
+        try:
+            result = await transcriber.transcribe(
+                mono_path,
+                punctuation_mode=punctuation_mode,
+                progress_callback=_make_transcribe_progress_cb(
+                    progress_callback, duration_seconds, 35.0, 90.0
+                ),
+            )
+            # Назначаем всех SPEAKER 1
+            assigned = []
+            for seg in result.get("segments", []):
+                text = (seg.get("text") or "").strip()
+                if not text:
+                    continue
+                assigned.append(
+                    {
+                        "start": round(float(seg["start"]), 3),
+                        "end": round(float(seg["end"]), 3),
+                        "text": text,
+                        "speaker_id": 1,
+                        "speaker": "SPEAKER 1",
+                    }
+                )
+            return {
+                "transcriptText": result.get("transcriptText", ""),
+                "raw_text": result.get("raw_text", ""),
+                "textLength": result.get("textLength", 0),
+                "processing_time": result.get("processing_time", 0),
+                "duration_seconds": duration_seconds,
+                "segments": assigned,
+            }
+        finally:
+            try:
+                os.remove(mono_path)
+            except Exception:
+                pass
+
+    # Каналы разные — транскрибируем каждый отдельно
+    logger.info("Stereo split: транскрибация каждого канала отдельно...")
+    left = left.set_frame_rate(16000).set_channels(1)
+    right = right.set_frame_rate(16000).set_channels(1)
 
     with (
         tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as lf,
@@ -177,7 +228,6 @@ async def _transcribe_stereo_split(
         left_path, right_path = lf.name, rf.name
 
     try:
-        # Транскрибируем каждый канал отдельно
         if progress_callback:
             await progress_callback(
                 35.0, "transcribing", duration_seconds=duration_seconds
@@ -186,7 +236,7 @@ async def _transcribe_stereo_split(
         result_l = await transcriber.transcribe(
             left_path,
             punctuation_mode=punctuation_mode,
-            progress_callback=None,  # прогресс будет общий
+            progress_callback=None,
         )
         result_r = await transcriber.transcribe(
             right_path,
@@ -199,7 +249,6 @@ async def _transcribe_stereo_split(
                 90.0, "saving_result", duration_seconds=duration_seconds
             )
 
-        # Объединяем сегменты с назначением спикеров
         all_segments = []
         for seg in result_l.get("segments", []):
             text = (seg.get("text") or "").strip()
@@ -228,13 +277,9 @@ async def _transcribe_stereo_split(
                 }
             )
 
-        # Сортируем по времени
         all_segments.sort(key=lambda x: x["start"])
-
-        # Собираем тексты
         raw_parts = [s["text"] for s in all_segments]
         raw_text = " ".join(raw_parts).strip()
-
         total_processing = result_l.get("processing_time", 0) + result_r.get(
             "processing_time", 0
         )
@@ -253,6 +298,31 @@ async def _transcribe_stereo_split(
                 os.remove(p)
             except Exception:
                 pass
+
+
+def _channels_are_identical(
+    left: AudioSegment, right: AudioSegment, threshold: float = 0.95
+) -> bool:
+    """Проверяет, идентичны ли два аудио-канала (корреляция > threshold)."""
+    try:
+        import numpy as np
+
+        l_samples = np.array(left.get_array_of_samples(), dtype=np.float64)
+        r_samples = np.array(right.get_array_of_samples(), dtype=np.float64)
+        min_len = min(len(l_samples), len(r_samples))
+        if min_len < 1000:
+            return True
+        l_samples = l_samples[:min_len]
+        r_samples = r_samples[:min_len]
+        l_norm = l_samples - np.mean(l_samples)
+        r_norm = r_samples - np.mean(r_samples)
+        denom = np.sqrt(np.sum(l_norm**2) * np.sum(r_norm**2))
+        if denom == 0:
+            return True
+        correlation = np.sum(l_norm * r_norm) / denom
+        return correlation > threshold
+    except Exception:
+        return False
 
 
 def _make_transcribe_progress_cb(
