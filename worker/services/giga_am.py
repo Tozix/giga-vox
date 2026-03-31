@@ -1,6 +1,7 @@
 import asyncio
 import os
 import tempfile
+import threading
 import time
 import warnings
 from contextlib import contextmanager
@@ -61,6 +62,8 @@ class AudioTranscriberGigaAM:
         self.vad_merge_gap_ms = int(getattr(config, "VAD_MERGE_GAP_MS", 500))
         self.max_retries = 3  # Максимальное количество попыток ресегментации
         self.max_concurrent_tasks = max(1, int(config.CONCURRENT_TASKS))
+        # Lock для VAD — TorchScript VAD не thread-safe (internal state corruption)
+        self._vad_lock = threading.Lock()
 
         # Флаг для разделения сегментов
         self.segment_delimiter = (
@@ -170,17 +173,17 @@ class AudioTranscriberGigaAM:
 
         samples = samples / (1 << (8 * audio.sample_width - 1))
 
-        # Получаем тайминг речевых отрезков в семплах
-        speech_timestamps = get_speech_timestamps(
-            samples,
-            self.vad_model,
-            threshold=threshold,
-            sampling_rate=self.sample_rate,
-            min_speech_duration_ms=self.min_segment_len,
-            # min_silence_duration_ms=self.min_silence_len, Возвращать паузы длиннее этого параметра
-            min_silence_duration_ms=self.min_silence_len,
-            window_size_samples=512,  # размер окна для VAD
-        )
+        # VAD не thread-safe — TorchScript internal state corruption при параллельных вызовах
+        with self._vad_lock:
+            speech_timestamps = get_speech_timestamps(
+                samples,
+                self.vad_model,
+                threshold=threshold,
+                sampling_rate=self.sample_rate,
+                min_speech_duration_ms=self.min_segment_len,
+                min_silence_duration_ms=self.min_silence_len,
+                window_size_samples=512,
+            )
 
         # Преобразуем семплы в миллисекунды для pydub
         for ts in speech_timestamps:
