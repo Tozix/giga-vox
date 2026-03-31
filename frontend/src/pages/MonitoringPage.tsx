@@ -3,7 +3,7 @@ import type { QueueStateResponse, TaskResponse, TaskStatus } from '@/types/api'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 
-const POLL_INTERVAL_MS = 3000
+const POLL_INTERVAL_MS = 5000
 const STATUS_COLORS: Record<TaskStatus, { bg: string; text: string; border: string; label: string }> = {
   PENDING: { bg: 'bg-amber-500/20', text: 'text-amber-400', border: 'border-amber-500/30', label: 'В очереди' },
   PROCESSING: { bg: 'bg-indigo-500/20', text: 'text-indigo-400', border: 'border-indigo-500/30', label: 'Обрабатывается' },
@@ -97,15 +97,11 @@ export const MonitoringPage = () => {
   const [sortBy, setSortBy] = useState<'createdAt' | 'startedAt' | 'duration' | 'fileSize'>('createdAt')
   const [sortDesc, setSortDesc] = useState(true)
 
-  useEffect(() => {
-    const interval = setInterval(() => setNow(Date.now()), 1000)
-    return () => clearInterval(interval)
-  }, [])
-
   const fetchData = useCallback(async () => {
     try {
+      const statusFilter = filters.statuses.length > 0 ? filters.statuses.join(',') : undefined
       const [allTasks, queue] = await Promise.all([
-        apiService.getAllTasks(1, 500),
+        apiService.getAllTasks(1, 200, statusFilter),
         apiService.getQueueState(),
       ])
       setTasks(allTasks.data)
@@ -118,13 +114,18 @@ export const MonitoringPage = () => {
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [filters.statuses])
 
   useEffect(() => {
     fetchData()
     const interval = setInterval(fetchData, POLL_INTERVAL_MS)
     return () => clearInterval(interval)
   }, [fetchData])
+
+  useEffect(() => {
+    const interval = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(interval)
+  }, [])
 
   const stats = useMemo(() => {
     const pending = tasks.filter((t) => t.status === 'PENDING')
@@ -159,7 +160,7 @@ export const MonitoringPage = () => {
     }
 
     if (filters.statuses.length > 0) {
-      result = result.filter((t) => filters.statuses.includes(t.status))
+      // Server-side filtering already applied, skip client-side
     }
 
     if (filters.workerId) {

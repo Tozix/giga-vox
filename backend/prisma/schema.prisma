@@ -75,6 +75,8 @@ model TranscriptionTask {
 
   @@index([taskId])
   @@index([assignedNodeId])
+  @@index([status, createdAt(sort: desc)])
+  @@index([createdAt(sort: desc)])
   @@map("transcription_tasks")
 }
 

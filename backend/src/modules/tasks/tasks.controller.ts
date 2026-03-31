@@ -399,15 +399,14 @@ export class TasksController {
     description: 'Список всех задач',
     type: TasksPaginateDto,
   })
-  async getAllTasks(@Query() filters: FiltersDto): Promise<TasksPaginateDto> {
-    const { tasks, total } = await this.tasksService.getAllTasksForMonitoring(filters);
-    return {
-      data: tasks.map((t) => ({
-        ...t,
-        tokenName: t.token?.name,
-        tokenValue: t.token?.token ? `${t.token.token.slice(0, 8)}...` : null,
-      })) as any,
-      total,
-    };
-  }
+   async getAllTasks(@Query() filters: FiltersDto): Promise<TasksPaginateDto> {
+     const { tasks, total } = await this.tasksService.getAllTasksForMonitoring(filters);
+     return {
+       data: tasks.map((t) => ({
+         ...t,
+         tokenName: (t as any).token?.name,
+       })) as any,
+       total,
+     };
+   }
 }

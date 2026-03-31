@@ -379,6 +379,10 @@ def _worker_loop():
                 max_speakers=offer.max_speakers,
                 progress_callback=progress_cb,
             )
+            logger.info(
+                f"Задача {offer.task_id}: транскрипция завершена, "
+                f"text_len={result['text_length']}, processing_time={result['processing_time']}s"
+            )
             res = TaskResultPayload(
                 task_id=offer.task_id,
                 attempt=offer.attempt,
@@ -388,6 +392,7 @@ def _worker_loop():
                 duration_seconds=result.get("duration_seconds"),
                 extended_result=result["extended_result"],
             )
+            logger.info(f"Задача {offer.task_id}: отправка результата на Master...")
             out_queue.put(("result", res.model_dump()))
         except asyncio.CancelledError:
             fail = TaskFailedPayload(

@@ -74,13 +74,14 @@ def init_torch():
 
 
 async def _get_or_load_transcriber(model_type: str) -> AudioTranscriberGigaAM:
+    if model_type in _transcribers:
+        return _transcribers[model_type]
     with _transcribers_lock:
         if model_type in _transcribers:
             return _transcribers[model_type]
-    t = await asyncio.get_event_loop().run_in_executor(
-        None, lambda: AudioTranscriberGigaAM(config, model_type=model_type)
-    )
-    with _transcribers_lock:
+        t = await asyncio.get_event_loop().run_in_executor(
+            None, lambda: AudioTranscriberGigaAM(config, model_type=model_type)
+        )
         _transcribers[model_type] = t
     logger.info(f"Модель {model_type} загружена и кэширована")
     return t
@@ -88,31 +89,38 @@ async def _get_or_load_transcriber(model_type: str) -> AudioTranscriberGigaAM:
 
 async def _get_or_load_diarizer() -> SpeakerDiarizationService:
     global _speaker_diarizer
+    if _speaker_diarizer is not None:
+        return _speaker_diarizer
     with _speaker_diarizer_lock:
         if _speaker_diarizer is not None:
             return _speaker_diarizer
-    d = await asyncio.get_event_loop().run_in_executor(
-        None, SpeakerDiarizationService, config
-    )
-    with _speaker_diarizer_lock:
-        _speaker_diarizer = d
+        _speaker_diarizer = await asyncio.get_event_loop().run_in_executor(
+            None, SpeakerDiarizationService, config
+        )
     logger.info("Сервис диаризации senko загружен")
-    return d
+    return _speaker_diarizer
 
 
 async def preload_models():
-    """Предзагрузить модели при старте: MODEL_TYPE (дефолтная) + PRELOAD_MODELS.
-    Если модели нет на диске — GigaAM скачает её при загрузке.
+    """Предзагрузить модели при старте: MODEL_TYPE (дефолтная) + PRELOAD_MODELS + senko diarizer.
+    Загружается ДО приёма задач, чтобы избежать race condition и параллельной загрузки.
     """
     to_load = list(Config.parse_preload_models())
     default = config.MODEL_TYPE
     if default not in to_load and default in config.ASR_MODELS:
         to_load.insert(0, default)
+    # Добавляем v3_e2e_rnnt если это не дефолтная модель — она часто используется
+    if "v3_e2e_rnnt" not in to_load and "v3_e2e_rnnt" in config.ASR_MODELS:
+        to_load.append("v3_e2e_rnnt")
     for m in to_load:
         if m in config.ASR_MODELS:
             await _get_or_load_transcriber(m)
         else:
             logger.warn(f"Модель {m} не в ASR_MODELS, пропуск")
+    # Предзагружаем senko diarizer один раз до приёма задач
+    if getattr(config, "DIARIZATION_ENABLED", True):
+        await _get_or_load_diarizer()
+        logger.info("Senko diarizer предзагружен при старте")
 
 
 async def close_models():
