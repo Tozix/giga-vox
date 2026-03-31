@@ -7,7 +7,4 @@ services:
       - ./worker/.env
     restart: always
     volumes:
-      - worker_models:/app/models
-
-volumes:
-  worker_models:
+      - ./worker/models:/app/models
