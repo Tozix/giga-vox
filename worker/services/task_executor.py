@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import os
 import platform
+import threading
 from typing import Any, Callable, Coroutine, Dict, Optional
 
 
@@ -34,9 +35,9 @@ config = Config()
 logger = NestLogger(name="TaskExecutor", level=config.LOG_LEVEL, context="TaskExecutor")
 
 _transcribers: Dict[str, AudioTranscriberGigaAM] = {}
-_transcribers_lock = asyncio.Lock()
+_transcribers_lock = threading.Lock()
 _speaker_diarizer: Optional[SpeakerDiarizationService] = None
-_speaker_diarizer_lock = asyncio.Lock()
+_speaker_diarizer_lock = threading.Lock()
 
 
 def init_torch():
@@ -56,28 +57,30 @@ def init_torch():
 
 
 async def _get_or_load_transcriber(model_type: str) -> AudioTranscriberGigaAM:
-    async with _transcribers_lock:
+    with _transcribers_lock:
         if model_type in _transcribers:
             return _transcribers[model_type]
-        loop = asyncio.get_event_loop()
-        t = await loop.run_in_executor(
-            None, lambda: AudioTranscriberGigaAM(config, model_type=model_type)
-        )
+    t = await asyncio.get_event_loop().run_in_executor(
+        None, lambda: AudioTranscriberGigaAM(config, model_type=model_type)
+    )
+    with _transcribers_lock:
         _transcribers[model_type] = t
-        logger.info(f"Модель {model_type} загружена и кэширована")
-        return t
+    logger.info(f"Модель {model_type} загружена и кэширована")
+    return t
 
 
 async def _get_or_load_diarizer() -> SpeakerDiarizationService:
     global _speaker_diarizer
-    async with _speaker_diarizer_lock:
+    with _speaker_diarizer_lock:
         if _speaker_diarizer is not None:
             return _speaker_diarizer
-        loop = asyncio.get_event_loop()
-        d = await loop.run_in_executor(None, SpeakerDiarizationService, config)
+    d = await asyncio.get_event_loop().run_in_executor(
+        None, SpeakerDiarizationService, config
+    )
+    with _speaker_diarizer_lock:
         _speaker_diarizer = d
-        logger.info("Сервис диаризации senko загружен")
-        return d
+    logger.info("Сервис диаризации senko загружен")
+    return d
 
 
 async def preload_models():
@@ -96,7 +99,7 @@ async def preload_models():
 
 
 async def close_models():
-    async with _transcribers_lock:
+    with _transcribers_lock:
         for t in _transcribers.values():
             try:
                 t.close()
@@ -104,7 +107,7 @@ async def close_models():
                 pass
         _transcribers.clear()
     global _speaker_diarizer
-    async with _speaker_diarizer_lock:
+    with _speaker_diarizer_lock:
         _speaker_diarizer = None
 
 
