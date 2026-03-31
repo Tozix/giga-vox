@@ -327,7 +327,16 @@ def _worker_loop():
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
 
-    async def process_one(offer: TaskOfferPayload):
+    def run_task_in_thread(offer: TaskOfferPayload):
+        """Запускает задачу в отдельном потоке со своим event loop."""
+        task_loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(task_loop)
+        try:
+            task_loop.run_until_complete(_process_task(offer))
+        finally:
+            task_loop.close()
+
+    async def _process_task(offer: TaskOfferPayload):
         async def progress_cb(pct: float, stage: str, **kwargs: Any):
             if _is_cancelled(offer.task_id):
                 raise asyncio.CancelledError()
@@ -401,19 +410,14 @@ def _worker_loop():
     async def worker_coro():
         await preload_models()
         max_workers = max(1, int(config.CONCURRENT_TASKS))
-        executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
-        task_semaphore = asyncio.Semaphore(max_workers)
-
-        async def process_with_semaphore(offer):
-            async with task_semaphore:
-                await process_one(offer)
-
-        active_tasks = set()
+        thread_pool = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
+        task_futures: Set[concurrent.futures.Future] = set()
 
         while not _shutdown_event.is_set():
             try:
                 offer = await asyncio.wait_for(
-                    loop.run_in_executor(executor, offer_queue.get), timeout=1.0
+                    loop.run_in_executor(None, offer_queue.get),
+                    timeout=1.0,
                 )
             except asyncio.TimeoutError:
                 continue
@@ -421,12 +425,21 @@ def _worker_loop():
                 break
             if offer is None:
                 break
-            task = asyncio.create_task(process_with_semaphore(offer))
-            active_tasks.add(task)
-            task.add_done_callback(active_tasks.discard)
+            future = thread_pool.submit(run_task_in_thread, offer)
+            task_futures.add(future)
+            future.add_done_callback(task_futures.discard)
 
-        if active_tasks:
-            await asyncio.gather(*active_tasks, return_exceptions=True)
+        for f in concurrent.futures.as_completed(task_futures):
+            try:
+                f.result()
+            except Exception:
+                pass
+
+        for f in concurrent.futures.as_completed(task_futures):
+            try:
+                f.result()
+            except Exception:
+                pass
 
     try:
         loop.run_until_complete(worker_coro())
