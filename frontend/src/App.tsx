@@ -5,6 +5,7 @@ import { Layout } from './components/Layout'
 import { LoginPage } from './pages/LoginPage'
 import { TranscriptionPage } from './pages/TranscriptionPage'
 import { ActiveTasksPage } from './pages/ActiveTasksPage'
+import { MonitoringPage } from './pages/MonitoringPage'
 import { AdminPage } from './pages/AdminPage'
 import { StatisticsPage } from './pages/StatisticsPage'
 import { DocsPage } from './pages/DocsPage'
@@ -29,6 +30,14 @@ function App() {
               element={
                 <ProtectedRoute>
                   <ActiveTasksPage />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/monitoring"
+              element={
+                <ProtectedRoute>
+                  <MonitoringPage />
                 </ProtectedRoute>
               }
             />
