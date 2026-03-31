@@ -49,10 +49,17 @@ def init_torch():
     if not torch.cuda.is_available():
         n_cpu = os.cpu_count() or 4
         concurrent = max(1, int(config.CONCURRENT_TASKS))
+        max_threads = max(1, n_cpu // concurrent)
         if config.TORCH_NUM_THREADS > 0:
             cpu_threads = config.TORCH_NUM_THREADS
+            if cpu_threads > max_threads:
+                logger.warn(
+                    f"TORCH_NUM_THREADS={cpu_threads} слишком много для {concurrent} "
+                    f"параллельных задач (лимит: {max_threads}), уменьшено"
+                )
+                cpu_threads = max_threads
         else:
-            cpu_threads = max(1, n_cpu // concurrent)
+            cpu_threads = max_threads
         torch.set_num_threads(cpu_threads)
         if (
             hasattr(torch, "set_num_interop_threads")

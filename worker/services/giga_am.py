@@ -301,7 +301,7 @@ class AudioTranscriberGigaAM:
         text = ""
 
         try:
-            if segment_num % 10 == 1 or segment_num == total_segments:
+            if segment_num % 5 == 1 or segment_num == total_segments:
                 self.logger.info(f"{log_prefix} Обработка...")
 
             samples = torch.tensor(segment.get_array_of_samples(), dtype=torch.float32)
@@ -369,6 +369,11 @@ class AudioTranscriberGigaAM:
                 total_chunks = len(chunks)
                 progress_lock = asyncio.Lock()
                 completed = [0]  # mutable for closure
+
+                self.logger.info(
+                    f"Начало транскрипции: {total_chunks} сегментов, "
+                    f"параллельно={self.max_concurrent_tasks}"
+                )
 
                 async def process_with_semaphore(start: int, end: int, i: int):
                     async with semaphore:
