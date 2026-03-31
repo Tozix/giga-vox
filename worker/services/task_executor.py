@@ -149,6 +149,112 @@ def _has_overlapping_segments(segments: list) -> bool:
     return False
 
 
+async def _transcribe_stereo_split(
+    audio_path: str,
+    transcriber,
+    diarizer,
+    punctuation_mode: str,
+    progress_callback,
+    duration_seconds: float,
+) -> Dict[str, Any]:
+    """Транскрибирует стерео-файл: L канал = спикер 1, R канал = спикер 2."""
+    import tempfile
+    from pydub import AudioSegment
+
+    audio = AudioSegment.from_file(audio_path)
+    if audio.channels < 2:
+        raise ValueError("Stereo split requires stereo audio")
+
+    left = audio.split_to_mono()[0].set_frame_rate(16000).set_channels(1)
+    right = audio.split_to_mono()[1].set_frame_rate(16000).set_channels(1)
+
+    with (
+        tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as lf,
+        tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as rf,
+    ):
+        left.export(lf.name, format="wav")
+        right.export(rf.name, format="wav")
+        left_path, right_path = lf.name, rf.name
+
+    try:
+        # Транскрибируем каждый канал отдельно
+        if progress_callback:
+            await progress_callback(
+                35.0, "transcribing", duration_seconds=duration_seconds
+            )
+
+        result_l = await transcriber.transcribe(
+            left_path,
+            punctuation_mode=punctuation_mode,
+            progress_callback=None,  # прогресс будет общий
+        )
+        result_r = await transcriber.transcribe(
+            right_path,
+            punctuation_mode=punctuation_mode,
+            progress_callback=None,
+        )
+
+        if progress_callback:
+            await progress_callback(
+                90.0, "saving_result", duration_seconds=duration_seconds
+            )
+
+        # Объединяем сегменты с назначением спикеров
+        all_segments = []
+        for seg in result_l.get("segments", []):
+            text = (seg.get("text") or "").strip()
+            if not text:
+                continue
+            all_segments.append(
+                {
+                    "start": round(float(seg["start"]), 3),
+                    "end": round(float(seg["end"]), 3),
+                    "text": text,
+                    "speaker_id": 1,
+                    "speaker": "SPEAKER 1",
+                }
+            )
+        for seg in result_r.get("segments", []):
+            text = (seg.get("text") or "").strip()
+            if not text:
+                continue
+            all_segments.append(
+                {
+                    "start": round(float(seg["start"]), 3),
+                    "end": round(float(seg["end"]), 3),
+                    "text": text,
+                    "speaker_id": 2,
+                    "speaker": "SPEAKER 2",
+                }
+            )
+
+        # Сортируем по времени
+        all_segments.sort(key=lambda x: x["start"])
+
+        # Собираем тексты
+        raw_parts = [s["text"] for s in all_segments]
+        raw_text = " ".join(raw_parts).strip()
+
+        total_processing = result_l.get("processing_time", 0) + result_r.get(
+            "processing_time", 0
+        )
+
+        return {
+            "transcriptText": raw_text,
+            "raw_text": raw_text,
+            "textLength": len(raw_text),
+            "processing_time": round(total_processing, 2),
+            "duration_seconds": duration_seconds,
+            "segments": all_segments,
+        }
+    finally:
+        for p in (left_path, right_path):
+            try:
+                os.remove(p)
+            except Exception:
+                pass
+
+
 def _make_transcribe_progress_cb(
     progress_callback: Optional[Callable[..., Coroutine[Any, Any, None]]],
     duration_seconds: Optional[float],
@@ -284,9 +390,9 @@ async def execute_transcription(
                         > 60.0
                     )
                     # Stereo split: сегменты перекрываются (L и R каналы с одинаковыми таймкодами)
-                    # — транскрибируем целиком, потом назначаем спикеров
-                    has_overlap = _has_overlapping_segments(diarization_segments)
-                    if single_long or has_overlap:
+                    # — транскрибируем каждый канал отдельно, потом объединяем
+                    is_stereo_split = _has_overlapping_segments(diarization_segments)
+                    if single_long:
                         result = await transcriber.transcribe(
                             local_file_path,
                             punctuation_mode=punctuation_mode,
@@ -298,8 +404,29 @@ async def execute_transcription(
                         normalized_text = result.get("transcriptText", "")
                         asr_segments = result.get("segments", [])
                         assigned_segments = diarizer.assign_speakers_to_asr_segments(
-                            asr_segments, []
+                            asr_segments, diarization_segments
                         )
+                        output_variants = diarizer.build_output_variants(
+                            assigned_segments=assigned_segments,
+                            raw_text=raw_text,
+                            normalized_text=normalized_text,
+                        )
+                    elif is_stereo_split:
+                        logger.info(
+                            "Stereo split: транскрибация каждого канала отдельно..."
+                        )
+                        result = await _transcribe_stereo_split(
+                            local_file_path,
+                            transcriber,
+                            diarizer,
+                            punctuation_mode,
+                            progress_callback,
+                            duration_seconds,
+                        )
+                        raw_text = result.get("raw_text", "")
+                        normalized_text = result.get("transcriptText", "")
+                        asr_segments = result.get("segments", [])
+                        assigned_segments = asr_segments  # уже назначены спикеры
                         output_variants = diarizer.build_output_variants(
                             assigned_segments=assigned_segments,
                             raw_text=raw_text,
