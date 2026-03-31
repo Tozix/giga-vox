@@ -63,35 +63,38 @@ export class WorkersService {
    */
   async updateHeartbeat(nodeId: string, data: any) {
     const resources = data?.resources ?? {};
-    const activeJobs =
-      resources.active_jobs ?? resources.activeJobs ?? 0;
-    const maxQueue =
-      resources.max_queue ?? resources.maxQueue ?? 4;
+    const activeJobs = resources.active_jobs ?? resources.activeJobs ?? 0;
+    const maxQueue = resources.max_queue ?? resources.maxQueue ?? 4;
     const capacityCpu =
       resources.cpu_cores ?? resources.capacityCpu ?? resources.cpuCores;
     const capacityMemMb =
       resources.mem_total_mb ?? resources.capacityMemMb ?? resources.memTotalMb;
 
-    return this.prisma.workerNode.update({
-      where: { nodeId },
-      data: {
-        lastSeenAt: new Date(),
-        activeJobs: Number(activeJobs),
-        maxQueue: Number(maxQueue),
-        capacityCpu: capacityCpu != null ? Number(capacityCpu) : undefined,
-        capacityMemMb: capacityMemMb != null ? Number(capacityMemMb) : undefined,
-      },
-    }).then((node) => {
-      const runningTaskIds = Array.isArray(data?.running_tasks) ? data.running_tasks : [];
-      this.nodeStateCache.set(nodeId, {
-        nodeId,
-        activeJobs: node.activeJobs,
-        runningTaskIds,
-        lastSeenAt: node.lastSeenAt ?? new Date(),
-        maxQueue: node.maxQueue,
+    return this.prisma.workerNode
+      .update({
+        where: { nodeId },
+        data: {
+          lastSeenAt: new Date(),
+          activeJobs: Number(activeJobs),
+          maxQueue: Number(maxQueue),
+          capacityCpu: capacityCpu != null ? Number(capacityCpu) : undefined,
+          capacityMemMb:
+            capacityMemMb != null ? Number(capacityMemMb) : undefined,
+        },
+      })
+      .then((node) => {
+        const runningTaskIds = Array.isArray(data?.running_tasks)
+          ? data.running_tasks
+          : [];
+        this.nodeStateCache.set(nodeId, {
+          nodeId,
+          activeJobs: node.activeJobs,
+          runningTaskIds,
+          lastSeenAt: node.lastSeenAt ?? new Date(),
+          maxQueue: node.maxQueue,
+        });
+        return node;
       });
-      return node;
-    });
   }
 
   /**
@@ -143,10 +146,7 @@ export class WorkersService {
   async findAvailableNode(connectedNodeIds?: string[]) {
     const nodes = await this.prisma.workerNode.findMany({
       where: { status: NodeStatus.ONLINE },
-      orderBy: [
-        { activeJobs: 'asc' },
-        { lastSeenAt: 'desc' },
-      ],
+      orderBy: [{ activeJobs: 'asc' }, { lastSeenAt: 'desc' }],
     });
     const filtered =
       connectedNodeIds && connectedNodeIds.length > 0

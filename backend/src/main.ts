@@ -18,7 +18,10 @@ async function bootstrap() {
   // CORS: для локальной разработки разрешаем любой origin с localhost/127.0.0.1
   app.enableCors({
     origin: (origin, callback) => {
-      if (!origin || /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
+      if (
+        !origin ||
+        /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)
+      ) {
         callback(null, true);
       } else {
         callback(null, false);

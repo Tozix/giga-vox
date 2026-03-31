@@ -41,29 +41,42 @@ _speaker_diarizer_lock = threading.Lock()
 
 
 def init_torch():
-    """Настроить torch threads (вызвать один раз при старте процесса)."""
+    """Настроить torch threads (вызвать один раз при старте процесса).
+
+    При параллельных задачах (CONCURRENT_TASKS > 1) ограничиваем потоки на таск,
+    чтобы избежать oversubscription: 4 задачи × все ядра = deadlock.
+    """
     if not torch.cuda.is_available():
         n_cpu = os.cpu_count() or 4
-        cpu_threads = (
-            config.TORCH_NUM_THREADS if config.TORCH_NUM_THREADS > 0 else n_cpu
-        )
+        concurrent = max(1, int(config.CONCURRENT_TASKS))
+        if config.TORCH_NUM_THREADS > 0:
+            cpu_threads = config.TORCH_NUM_THREADS
+        else:
+            cpu_threads = max(1, n_cpu // concurrent)
         torch.set_num_threads(cpu_threads)
         if (
             hasattr(torch, "set_num_interop_threads")
             and config.TORCH_NUM_INTEROP_THREADS is not None
         ):
             torch.set_num_interop_threads(config.TORCH_NUM_INTEROP_THREADS)
-        logger.info(f"PyTorch CPU threads: intra_op={cpu_threads}, cpu_count={n_cpu}")
+        logger.info(
+            f"PyTorch CPU threads: {cpu_threads}/task (cpu_count={n_cpu}, "
+            f"concurrent_tasks={concurrent}, "
+            f"total_capacity={cpu_threads * concurrent})"
+        )
 
 
 async def _get_or_load_transcriber(model_type: str) -> AudioTranscriberGigaAM:
     with _transcribers_lock:
         if model_type in _transcribers:
-            return _transcribers[model_type]
-    t = await asyncio.get_event_loop().run_in_executor(
-        None, lambda: AudioTranscriberGigaAM(config, model_type=model_type)
-    )
-    with _transcribers_lock:
+            existing = _transcribers[model_type]
+            if existing is not None:
+                return existing
+        # Загрузка под lock - другие потоки ждут (10-30 сек, редко)
+        logger.info(f"Загрузка модели {model_type} (первый вызов)...")
+        t = await asyncio.get_event_loop().run_in_executor(
+            None, lambda: AudioTranscriberGigaAM(config, model_type=model_type)
+        )
         _transcribers[model_type] = t
     logger.info(f"Модель {model_type} загружена и кэширована")
     return t
@@ -74,10 +87,12 @@ async def _get_or_load_diarizer() -> SpeakerDiarizationService:
     with _speaker_diarizer_lock:
         if _speaker_diarizer is not None:
             return _speaker_diarizer
-    d = await asyncio.get_event_loop().run_in_executor(
-        None, SpeakerDiarizationService, config
-    )
-    with _speaker_diarizer_lock:
+        logger.info(
+            "Загрузка сервиса диаризации senko (первый вызов, возможна задержка ~60с)..."
+        )
+        d = await asyncio.get_event_loop().run_in_executor(
+            None, SpeakerDiarizationService, config
+        )
         _speaker_diarizer = d
     logger.info("Сервис диаризации senko загружен")
     return d

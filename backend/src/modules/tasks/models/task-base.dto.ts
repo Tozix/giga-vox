@@ -52,7 +52,11 @@ export class TaskBaseDto {
   speakerMode?: string = 'fixed_2';
 
   @ApiPropertyOptional({ description: 'Количество спикеров', example: 2 })
-  @Transform(({ value }) => (value !== undefined && value !== '' ? parseInt(String(value), 10) : undefined))
+  @Transform(({ value }) =>
+    value !== undefined && value !== ''
+      ? parseInt(String(value), 10)
+      : undefined,
+  )
   @IsInt({ message: 'Количество спикеров должно быть целым числом' })
   @IsOptional()
   numSpeakers?: number;
@@ -61,7 +65,11 @@ export class TaskBaseDto {
     description: 'Максимальное количество спикеров',
     example: 5,
   })
-  @Transform(({ value }) => (value !== undefined && value !== '' ? parseInt(String(value), 10) : undefined))
+  @Transform(({ value }) =>
+    value !== undefined && value !== ''
+      ? parseInt(String(value), 10)
+      : undefined,
+  )
   @IsInt({ message: 'Число должно быть целым числом' })
   @IsOptional()
   maxSpeakers?: number;

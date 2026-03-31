@@ -81,7 +81,10 @@ export class InternalController {
       throw new HttpException('task not found', HttpStatus.NOT_FOUND);
     }
     if (!task.filePath) {
-      throw new HttpException('file not found (no file path)', HttpStatus.NOT_FOUND);
+      throw new HttpException(
+        'file not found (no file path)',
+        HttpStatus.NOT_FOUND,
+      );
     }
 
     if (!existsSync(task.filePath)) {
