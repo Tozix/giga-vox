@@ -6,3 +6,8 @@ services:
     env_file:
       - ./worker/.env
     restart: always
+    volumes:
+      - worker_models:/app/models
+
+volumes:
+  worker_models:
