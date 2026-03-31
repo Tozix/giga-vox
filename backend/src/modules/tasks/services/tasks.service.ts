@@ -322,6 +322,11 @@ export class TasksService {
    * Завершает задачу успешно
    */
   async completeTask(taskId: string, result: any) {
+    const extendedResult = result.extended_result || {};
+    if (extendedResult.segments) {
+      extendedResult.segments = extendedResult.segments.slice(0, 1000);
+    }
+
     const task = await this.prisma.transcriptionTask.update({
       where: { taskId },
       data: {
@@ -331,17 +336,20 @@ export class TasksService {
         textLength: result.text_length,
         processingTime: result.processing_time,
         durationSeconds: result.duration_seconds,
-        extendedResult: result.extended_result,
+        extendedResult,
       },
     });
 
-    // Обновляем статистику токена
     if (task.tokenId) {
-      await this.tokensService.updateStatistics(
-        task.tokenId,
-        result.duration_seconds || 0,
-        result.text_length || 0,
-      );
+      try {
+        await this.tokensService.updateStatistics(
+          task.tokenId,
+          result.duration_seconds || 0,
+          result.text_length || 0,
+        );
+      } catch (err) {
+        this.logger.error(`Ошибка обновления статистики токена: ${err}`);
+      }
     }
 
     // Удаляем аудиофайл после завершения

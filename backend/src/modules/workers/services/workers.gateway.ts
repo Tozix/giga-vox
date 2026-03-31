@@ -2,17 +2,20 @@ import { forwardRef, Inject, Logger, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import {
-    ConnectedSocket,
-    MessageBody,
-    OnGatewayConnection,
-    OnGatewayDisconnect,
-    SubscribeMessage,
-    WebSocketGateway,
-    WebSocketServer,
+  ConnectedSocket,
+  MessageBody,
+  OnGatewayConnection,
+  OnGatewayDisconnect,
+  SubscribeMessage,
+  WebSocketGateway,
+  WebSocketServer,
 } from '@nestjs/websockets';
 import { TaskStatus } from '@prisma/client';
 import { Server, Socket } from 'socket.io';
-import { WORKERS_CONNECTED, WORKERS_DISCONNECT } from '../../tasks/events/task.events';
+import {
+  WORKERS_CONNECTED,
+  WORKERS_DISCONNECT,
+} from '../../tasks/events/task.events';
 import { TasksService } from '../../tasks/services/tasks.service';
 import { TaskScheduler } from './task.scheduler';
 import { WorkersService } from './workers.service';
@@ -50,7 +53,7 @@ export class WorkersGateway
   ) {}
 
   async onModuleInit() {
-    // При старте бэкенда восстанавливаем задачи, которые могли зависнуть 
+    // При старте бэкенда восстанавливаем задачи, которые могли зависнуть
     // (например, бэк упал, воркеры отвалились или перезапустились).
     // На этом этапе активных соединений ещё нет, поэтому onlineNodeIds будет [].
     await this.tasksService.recoverStuckTasks([]);
@@ -185,18 +188,18 @@ export class WorkersGateway
     const nodeId = this.connections.get(client.id);
     this.logger.log(`Результаты задачи от ${nodeId}: ${data.task_id}`);
 
-    if (!data.task_id) return;
+    if (!data.task_id) return { ok: false, error: 'no task_id' };
 
     const taskMeta = await this.tasksService.getTaskStatus(data.task_id);
     if (!taskMeta) {
       this.logger.warn(`task_result: задача ${data.task_id} не найдена`);
-      return;
+      return { ok: false, error: 'task not found' };
     }
     if (taskMeta.status !== TaskStatus.PROCESSING) {
       this.logger.debug(
         `task_result: задача ${data.task_id} уже в статусе ${taskMeta.status}, пропуск (идемпотентность)`,
       );
-      return;
+      return { ok: true, task_id: data.task_id, skipped: true };
     }
 
     await this.tasksService.completeTask(data.task_id, data);
@@ -217,18 +220,18 @@ export class WorkersGateway
       `Ошибка задачи от ${nodeId}: ${data.task_id} - ${data.error}`,
     );
 
-    if (!data.task_id) return;
+    if (!data.task_id) return { ok: false, error: 'no task_id' };
 
     const taskMeta = await this.tasksService.getTaskStatus(data.task_id);
     if (!taskMeta) {
       this.logger.warn(`task_failed: задача ${data.task_id} не найдена`);
-      return;
+      return { ok: false, error: 'task not found' };
     }
     if (taskMeta.status !== TaskStatus.PROCESSING) {
       this.logger.debug(
         `task_failed: задача ${data.task_id} уже в статусе ${taskMeta.status}, пропуск (идемпотентность)`,
       );
-      return;
+      return { ok: true, task_id: data.task_id, skipped: true };
     }
 
     await this.tasksService.failTask(data.task_id, data.error);

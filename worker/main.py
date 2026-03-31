@@ -163,7 +163,7 @@ async def _resend_pending_results():
 
 
 async def _emit_with_ack(
-    event: str, payload: Dict[str, Any], timeout: int = 30
+    event: str, payload: Dict[str, Any], timeout: int = 60
 ) -> bool:
     if not sio.connected:
         return False
@@ -171,6 +171,7 @@ async def _emit_with_ack(
         ack_data = await sio.call(event, payload, namespace="/ws/node", timeout=timeout)
         if isinstance(ack_data, dict) and ack_data.get("ok"):
             return True
+        logger.warn(f"ACK для {event} вернул ok=false: {ack_data}")
     except Exception as e:
         logger.warn(f"Ошибка при отправке {event} (ACK не получен): {e}")
     return False
