@@ -436,21 +436,19 @@ def _worker_loop():
         _worker_ready.set()
         logger.info("Worker ready: модели загружены, приём задач открыт")
         max_workers = max(1, int(config.CONCURRENT_TASKS))
+        logger.info(f"Thread pool: max_workers={max_workers}")
         thread_pool = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
         task_futures: Set[concurrent.futures.Future] = set()
 
         while not _shutdown_event.is_set():
             try:
-                offer = await asyncio.wait_for(
-                    loop.run_in_executor(None, offer_queue.get),
-                    timeout=1.0,
-                )
-            except asyncio.TimeoutError:
+                offer = offer_queue.get_nowait()
+            except queue.Empty:
+                await asyncio.sleep(0.5)
                 continue
-            except Exception:
-                break
             if offer is None:
                 break
+            logger.info(f"Воркер забрал задачу {offer.task_id} из очереди, запуск...")
             future = thread_pool.submit(run_task_in_thread, offer)
             task_futures.add(future)
             future.add_done_callback(task_futures.discard)
