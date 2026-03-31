@@ -11,15 +11,13 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # Определяем режим работы: Docker или локальная разработка
 # В Docker переменные окружения должны быть установлены через ENV
 # В локальном режиме загружаем из .env файла
-IS_DOCKER = os.getenv("DOCKER_ENV", "false").lower() == "true" or os.path.exists("/.dockerenv")
+IS_DOCKER = os.getenv("DOCKER_ENV", "false").lower() == "true" or os.path.exists(
+    "/.dockerenv"
+)
 IS_LOCAL = not IS_DOCKER
 
 # Создание логгера
-logger = NestLogger(
-    name="Config",
-    level="INFO",
-    context="Config"
-)
+logger = NestLogger(name="Config", level="INFO", context="Config")
 
 # Загрузка переменных из .env только в локальном режиме
 env_loaded = False
@@ -29,9 +27,13 @@ if IS_LOCAL:
     if env_loaded:
         logger.info(f"Локальный режим: переменные окружения загружены из: {env_path}")
     else:
-        logger.warn(f"Локальный режим: файл .env не найден по пути: {env_path}. Используются значения по умолчанию.")
+        logger.warn(
+            f"Локальный режим: файл .env не найден по пути: {env_path}. Используются значения по умолчанию."
+        )
 else:
-    logger.info("Docker режим: переменные окружения загружаются из окружения контейнера")
+    logger.info(
+        "Docker режим: переменные окружения загружаются из окружения контейнера"
+    )
 
 
 class Config:
@@ -40,7 +42,7 @@ class Config:
     @staticmethod
     def str_to_bool(value):
         if isinstance(value, str):
-            return value.lower() in ('true', '1', 't')
+            return value.lower() in ("true", "1", "t")
         return False
 
     @staticmethod
@@ -50,7 +52,7 @@ class Config:
         if not val:
             return []
         return [m.strip() for m in val.split(",") if m.strip()]
- 
+
     # GigaAM (https://github.com/salute-developers/GigaAM)
     # ASR-модели, доступные для выбора в запросе
     ASR_MODELS = ("v2_ctc", "v2_rnnt", "v3_ctc", "v3_rnnt", "v3_e2e_ctc", "v3_e2e_rnnt")
@@ -59,10 +61,9 @@ class Config:
     MODEL_PATH = os.getenv("MODEL_PATH", "./models")
     MIN_SILENCE_LEN = os.getenv("MIN_SILENCE_LEN", 1000)
     SILENCE_THRESH = os.getenv("SILENCE_THRESH", -40)
-    # Длина сегмента в миллисекундах
-    MAX_SEGMENT_LEN = os.getenv("MAX_SEGMENT_LEN", "10000")
-    USE_SEGMENT_DELIMITERS = str_to_bool(
-        os.getenv("USE_SEGMENT_DELIMITERS", "False"))
+    # Длина сегмента в миллисекундах (0 = без лимита)
+    MAX_SEGMENT_LEN = int(os.getenv("MAX_SEGMENT_LEN", "60000"))
+    USE_SEGMENT_DELIMITERS = str_to_bool(os.getenv("USE_SEGMENT_DELIMITERS", "False"))
     USE_FP16 = str_to_bool(os.getenv("USE_FP16", "False"))
     CONCURRENT_TASKS = os.getenv("CONCURRENT_TASKS", 1)
     USE_VAD_ONNX = str_to_bool(os.getenv("USE_VAD_ONNX", "True"))
@@ -72,9 +73,9 @@ class Config:
     _interop = os.getenv("TORCH_NUM_INTEROP_THREADS", "").strip()
     TORCH_NUM_INTEROP_THREADS = int(_interop) if _interop.isdigit() else None
     USE_PUNCTUATION_RESTORATION = str_to_bool(
-        os.getenv("USE_PUNCTUATION_RESTORATION", "True"))
-    USE_ML_PUNCTUATION = str_to_bool(
-        os.getenv("USE_ML_PUNCTUATION", "False"))
+        os.getenv("USE_PUNCTUATION_RESTORATION", "True")
+    )
+    USE_ML_PUNCTUATION = str_to_bool(os.getenv("USE_ML_PUNCTUATION", "False"))
     LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")
 
     # Speaker diarization (senko)
@@ -89,11 +90,17 @@ class Config:
     # Точный режим: короче подсегменты в senko — лучше разделение похожих голосов, чуть дольше по времени.
     DIARIZATION_ACCURATE = str_to_bool(os.getenv("DIARIZATION_ACCURATE", "false"))
     # Ресэмплинг в 16 kHz: librosa (soxr_hq) — качественнее, pydub — быстрее. При похожих голосах попробовать librosa.
-    DIARIZATION_RESAMPLE = (os.getenv("DIARIZATION_RESAMPLE", "pydub").strip().lower() or "pydub") in ("librosa", "1", "true")
+    DIARIZATION_RESAMPLE = (
+        os.getenv("DIARIZATION_RESAMPLE", "pydub").strip().lower() or "pydub"
+    ) in ("librosa", "1", "true")
     # Пиковая нормализация перед диаризацией (может помочь при тихом/неравномерном звуке).
-    DIARIZATION_NORMALIZE_PEAK = str_to_bool(os.getenv("DIARIZATION_NORMALIZE_PEAK", "false"))
+    DIARIZATION_NORMALIZE_PEAK = str_to_bool(
+        os.getenv("DIARIZATION_NORMALIZE_PEAK", "false")
+    )
     # Стерео: левый канал = спикер 1, правый = спикер 2 (для записей звонков с разделением по каналам).
-    DIARIZATION_STEREO_SPLIT = str_to_bool(os.getenv("DIARIZATION_STEREO_SPLIT", "false"))
+    DIARIZATION_STEREO_SPLIT = str_to_bool(
+        os.getenv("DIARIZATION_STEREO_SPLIT", "false")
+    )
 
     # --- Подключение к Master (Node.js backend) ---
     NODE_ID = os.getenv("NODE_ID", "")  # уникальный id ноды; пусто = auto-generate

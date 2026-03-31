@@ -34,6 +34,12 @@ export class TaskResponseDto extends OmitType(TaskBaseDto, [] as const) {
   @ApiPropertyOptional({ description: 'Дата завершения выполнения' })
   completedAt?: Date;
 
+  @ApiPropertyOptional({ description: 'Дата начала обработки' })
+  startedAt?: Date;
+
+  @ApiPropertyOptional({ description: 'ID воркера, выполняющего задачу' })
+  assignedNodeId?: string;
+
   @ApiPropertyOptional({
     description: 'Прогресс выполнения (%)',
     minimum: 0,

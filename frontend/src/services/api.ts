@@ -144,6 +144,11 @@ class ApiService {
     const res = await this.api.get<WorkersPaginateResponse>('/api/v1/workers')
     return res.data
   }
+
+  async getQueueState(): Promise<import('@/types/api').QueueStateResponse> {
+    const res = await this.api.get<import('@/types/api').QueueStateResponse>('/api/v1/workers/queue-state')
+    return res.data
+  }
 }
 
 export const apiService = new ApiService()

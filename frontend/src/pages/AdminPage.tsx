@@ -1,12 +1,13 @@
 import { WorkerList } from '@/components/WorkerList'
 import { apiService } from '@/services/api'
-import type { ApiToken, WorkerNode } from '@/types/api'
+import type { ApiToken, QueueStateResponse, WorkerNode } from '@/types/api'
 import dayjs from 'dayjs'
 import { FormEvent, useEffect, useState } from 'react'
 
 export const AdminPage = () => {
   const [tokens, setTokens] = useState<ApiToken[]>([])
   const [workers, setWorkers] = useState<WorkerNode[]>([])
+  const [queueState, setQueueState] = useState<QueueStateResponse['nodes']>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
 
@@ -41,8 +42,12 @@ export const AdminPage = () => {
 
   const loadWorkers = async () => {
     try {
-      const res = await apiService.getWorkers()
-      setWorkers(res.data)
+      const [workersRes, queueRes] = await Promise.all([
+        apiService.getWorkers(),
+        apiService.getQueueState(),
+      ])
+      setWorkers(workersRes.data)
+      setQueueState(queueRes.nodes)
     } catch { /* silent */ }
   }
 
@@ -255,7 +260,7 @@ export const AdminPage = () => {
       )}
 
       {/* Workers */}
-      <WorkerList workers={workers} />
+      <WorkerList workers={workers} queueState={queueState} />
     </div>
   )
 }

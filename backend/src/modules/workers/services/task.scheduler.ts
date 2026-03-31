@@ -127,7 +127,7 @@ export class TaskScheduler {
         status: TaskStatus.PROCESSING,
         assignedNodeId: nodeId,
         startedAt: new Date(),
-        leaseExpiresAt: new Date(Date.now() + 600 * 1000),
+        leaseExpiresAt: new Date(Date.now() + 30 * 60 * 1000), // 30 minutes
       },
     });
     if (updated.count > 0) {

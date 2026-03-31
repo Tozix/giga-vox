@@ -71,6 +71,8 @@ export interface TaskResponse {
   transcriptText?: string | null
   createdAt: string
   completedAt?: string | null
+  startedAt?: string | null
+  assignedNodeId?: string | null
   progressPct?: number | null
   lastStage?: string | null
   errorMessage?: string | null
@@ -131,6 +133,18 @@ export interface WorkerNode {
 export interface WorkersPaginateResponse {
   data: WorkerNode[]
   total: number
+}
+
+export interface WorkerQueueState {
+  nodeId: string
+  activeJobs: number
+  runningTaskIds: string[]
+  lastSeenAt: string
+  maxQueue: number
+}
+
+export interface QueueStateResponse {
+  nodes: WorkerQueueState[]
 }
 
 export type PunctuationMode = 'none' | 'basic' | 'pro'

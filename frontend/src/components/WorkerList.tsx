@@ -1,8 +1,9 @@
-import type { WorkerNode } from '@/types/api'
+import type { WorkerNode, WorkerQueueState } from '@/types/api'
 import dayjs from 'dayjs'
 
 interface WorkerListProps {
   workers: WorkerNode[]
+  queueState?: WorkerQueueState[]
 }
 
 const statusStyles: Record<string, string> = {
@@ -11,7 +12,7 @@ const statusStyles: Record<string, string> = {
   OFFLINE: 'bg-gray-700/30 text-gray-500 border-gray-700',
 }
 
-export const WorkerList = ({ workers }: WorkerListProps) => (
+export const WorkerList = ({ workers, queueState = [] }: WorkerListProps) => (
   <div className="space-y-4">
     <h2 className="text-lg font-semibold text-white">Воркеры</h2>
 
@@ -26,6 +27,7 @@ export const WorkerList = ({ workers }: WorkerListProps) => (
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
         {workers.map((w) => {
           const load = w.maxQueue > 0 ? (w.activeJobs / w.maxQueue) * 100 : 0
+          const qState = queueState.find((q) => q.nodeId === w.nodeId)
           return (
             <div key={w.id} className="rounded-xl border border-gray-800 bg-gray-900 p-4 space-y-3">
               <div className="flex items-start justify-between">
@@ -50,6 +52,19 @@ export const WorkerList = ({ workers }: WorkerListProps) => (
                   />
                 </div>
               </div>
+
+              {qState && qState.runningTaskIds.length > 0 && (
+                <div className="text-xs">
+                  <p className="text-gray-600 uppercase tracking-wider mb-1">В работе:</p>
+                  <div className="flex flex-wrap gap-1">
+                    {qState.runningTaskIds.map((taskId) => (
+                      <span key={taskId} className="font-mono bg-indigo-500/10 text-indigo-400 px-1.5 py-0.5 rounded">
+                        {taskId.slice(0, 8)}…
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               <div className="grid grid-cols-2 gap-2 text-xs">
                 <div>

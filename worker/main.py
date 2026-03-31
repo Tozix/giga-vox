@@ -10,6 +10,7 @@ Worker Node — точка входа (Socket.IO).
 обработкой задач. Обработка (диаризация, транскрипция) выполняется в потоке воркера.
 Так соединение не рвётся при длительной диаризации.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -49,6 +50,7 @@ from services.task_executor import (
 config = Config()
 logger = NestLogger(name="WorkerNode", level=config.LOG_LEVEL, context="WorkerNode")
 
+
 def _get_persistent_node_id() -> str:
     """Получает или создает постоянный ID ноды в файле."""
     id_file = Path(config.BASE_DIR) / ".node_id"
@@ -72,6 +74,7 @@ def _get_persistent_node_id() -> str:
     except Exception:
         pass
     return new_id
+
 
 NODE_ID = _get_persistent_node_id()
 
@@ -109,7 +112,8 @@ def _resource_snapshot() -> ResourceSnapshot:
         jobs = _active_jobs
     return ResourceSnapshot(
         cpu_cores=config.NODE_CPU_LIMIT_CORES or os.cpu_count() or 1,
-        mem_total_mb=config.NODE_MEM_LIMIT_MB or (psutil.virtual_memory().total // (1024 * 1024)),
+        mem_total_mb=config.NODE_MEM_LIMIT_MB
+        or (psutil.virtual_memory().total // (1024 * 1024)),
         mem_available_mb=psutil.virtual_memory().available // (1024 * 1024),
         active_jobs=jobs,
         max_queue=config.NODE_MAX_QUEUE,
@@ -151,12 +155,16 @@ async def _resend_pending_results():
         if not success:
             with _pending_results_lock:
                 _pending_results.append(item)
-            logger.warn(f"Не удалось дослать {event} для {payload.get('task_id')}, возвращено в буфер")
+            logger.warn(
+                f"Не удалось дослать {event} для {payload.get('task_id')}, возвращено в буфер"
+            )
         else:
             logger.info(f"Успешно дослано {event} для {payload.get('task_id')}")
 
 
-async def _emit_with_ack(event: str, payload: Dict[str, Any], timeout: int = 30) -> bool:
+async def _emit_with_ack(
+    event: str, payload: Dict[str, Any], timeout: int = 30
+) -> bool:
     if not sio.connected:
         return False
     try:
@@ -185,7 +193,9 @@ async def on_task_offer(data: Dict[str, Any]):
 
     with _socket_state_lock:
         if _active_jobs >= config.NODE_MAX_QUEUE:
-            logger.warn(f"Задача {offer.task_id} отклонена: очередь полна")
+            logger.debug(
+                f"Задача {offer.task_id} отклонена: очередь полна ({_active_jobs}/{config.NODE_MAX_QUEUE})"
+            )
             try:
                 await sio.emit(
                     "task_reject",
@@ -205,7 +215,9 @@ async def on_task_offer(data: Dict[str, Any]):
     try:
         await sio.emit(
             "task_accept",
-            TaskAcceptPayload(task_id=offer.task_id, attempt=offer.attempt).model_dump(),
+            TaskAcceptPayload(
+                task_id=offer.task_id, attempt=offer.attempt
+            ).model_dump(),
             namespace="/ws/node",
         )
     except Exception as e:
@@ -234,7 +246,9 @@ async def _bridge_worker_output(loop: asyncio.AbstractEventLoop):
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     while not _shutdown_event.is_set():
         try:
-            item: Tuple[str, Dict[str, Any]] = await loop.run_in_executor(executor, out_queue.get)
+            item: Tuple[str, Dict[str, Any]] = await loop.run_in_executor(
+                executor, out_queue.get
+            )
         except Exception:
             break
         if item is None:
@@ -260,9 +274,13 @@ async def _bridge_worker_output(loop: asyncio.AbstractEventLoop):
                 with _pending_results_lock:
                     _pending_results.append({**payload, "_event": "task_result"})
                 if not sio.connected:
-                    logger.info(f"Задача {task_id} завершена, результат в буфере (нет соединения)")
+                    logger.info(
+                        f"Задача {task_id} завершена, результат в буфере (нет соединения)"
+                    )
                 else:
-                    logger.warn(f"Задача {task_id} завершена, ACK не получен, результат в буфере")
+                    logger.warn(
+                        f"Задача {task_id} завершена, ACK не получен, результат в буфере"
+                    )
         elif kind == "failed":
             await _emit_with_ack("task_failed", payload)
             with _socket_state_lock:
@@ -355,16 +373,20 @@ def _worker_loop():
             else:
                 msg = f"Ошибка загрузки аудио: {e.status} {e.message}"
             logger.error(f"Задача {offer.task_id}: {msg}")
-            out_queue.put((
-                "failed",
-                TaskFailedPayload(
-                    task_id=offer.task_id,
-                    attempt=offer.attempt,
-                    error=msg,
-                ).model_dump(),
-            ))
+            out_queue.put(
+                (
+                    "failed",
+                    TaskFailedPayload(
+                        task_id=offer.task_id,
+                        attempt=offer.attempt,
+                        error=msg,
+                    ).model_dump(),
+                )
+            )
         except Exception as e:
-            logger.error(f"Ошибка при выполнении задачи {offer.task_id}: {e}", exc_info=True)
+            logger.error(
+                f"Ошибка при выполнении задачи {offer.task_id}: {e}", exc_info=True
+            )
             fail = TaskFailedPayload(
                 task_id=offer.task_id,
                 attempt=offer.attempt,
@@ -395,7 +417,9 @@ def main():
     logger.info(f"Запуск Worker Node {NODE_ID}...")
     init_torch()
 
-    socket_thread = threading.Thread(target=lambda: asyncio.run(_socket_loop()), daemon=False)
+    socket_thread = threading.Thread(
+        target=lambda: asyncio.run(_socket_loop()), daemon=False
+    )
     worker_thread = threading.Thread(target=_worker_loop, daemon=False)
 
     socket_thread.start()

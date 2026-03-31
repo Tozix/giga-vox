@@ -6,11 +6,30 @@ import { Link } from 'react-router-dom'
 const POLL_INTERVAL_MS = 2500
 const ACTIVE_STATUSES = 'PENDING,PROCESSING'
 
+function formatDuration(ms: number): string {
+  const seconds = Math.floor(ms / 1000)
+  const minutes = Math.floor(seconds / 60)
+  const hours = Math.floor(minutes / 60)
+  if (hours > 0) {
+    return `${hours}ч ${minutes % 60}м`
+  }
+  if (minutes > 0) {
+    return `${minutes}м ${seconds % 60}с`
+  }
+  return `${seconds}с`
+}
+
 export const ActiveTasksPage = () => {
   const [tasks, setTasks] = useState<TaskResponse[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [now, setNow] = useState(Date.now())
   const pollingRefs = useRef<Record<string, number>>({})
+
+  useEffect(() => {
+    const interval = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(interval)
+  }, [])
 
   const fetchActiveTasks = async () => {
     try {
@@ -150,8 +169,18 @@ export const ActiveTasksPage = () => {
                         {task.status === 'COMPLETED' && 'Завершено'}
                         {task.status === 'FAILED' && 'Ошибка'}
                       </p>
+                      {task.status === 'PROCESSING' && task.startedAt && (
+                        <p className="text-xs text-indigo-400 mt-0.5">
+                          В работе: {formatDuration(now - new Date(task.startedAt).getTime())}
+                        </p>
+                      )}
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
+                      {task.assignedNodeId && (
+                        <span className="text-xs text-gray-500 font-mono" title="Worker">
+                          {task.assignedNodeId.slice(0, 8)}
+                        </span>
+                      )}
                       {isActive && task.progressPct != null && (
                         <span className="text-xs text-gray-400">
                           {Math.round(task.progressPct)}%

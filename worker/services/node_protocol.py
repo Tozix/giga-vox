@@ -14,6 +14,7 @@ Pydantic-схемы WebSocket-протокола Master <-> Worker.
   task_failed     worker -> master   ошибка выполнения
   task_cancel     master -> worker   отмена задачи на ноде
 """
+
 from __future__ import annotations
 
 import time
@@ -40,6 +41,7 @@ class NodeMessage(BaseModel):
 
 
 # ---------- worker -> master ----------
+
 
 class RegisterPayload(BaseModel):
     version: str = "1.0.0"
@@ -88,9 +90,10 @@ class TaskFailedPayload(BaseModel):
 
 # ---------- master -> worker ----------
 
+
 class RegisterAckPayload(BaseModel):
     ok: bool = True
-    lease_ttl_sec: int = 120
+    lease_ttl_sec: int = 1800  # 30 minutes
     heartbeat_interval_sec: int = 15
 
 
@@ -101,7 +104,7 @@ class HeartbeatAckPayload(BaseModel):
 class TaskOfferPayload(BaseModel):
     task_id: str
     attempt: int
-    lease_ttl_sec: int = 120
+    lease_ttl_sec: int = 1800  # 30 minutes
     audio_url: Optional[str] = None
     punctuation_mode: str = "basic"
     model: Optional[str] = None
@@ -119,12 +122,20 @@ class TaskCancelPayload(BaseModel):
 # ---------- helpers ----------
 
 MSG_TYPES_FROM_WORKER = {
-    "register", "heartbeat", "task_accept", "task_reject",
-    "task_progress", "task_result", "task_failed",
+    "register",
+    "heartbeat",
+    "task_accept",
+    "task_reject",
+    "task_progress",
+    "task_result",
+    "task_failed",
 }
 
 MSG_TYPES_FROM_MASTER = {
-    "register_ack", "heartbeat_ack", "task_offer", "task_cancel",
+    "register_ack",
+    "heartbeat_ack",
+    "task_offer",
+    "task_cancel",
 }
 
 
