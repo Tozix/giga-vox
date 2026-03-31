@@ -349,6 +349,8 @@ export class TasksService {
       data: {
         status: TaskStatus.COMPLETED,
         completedAt: new Date(),
+        progressPct: 100,
+        lastStage: 'completed',
         transcriptText: result.transcript_text,
         textLength: result.text_length,
         processingTime: result.processing_time,
@@ -397,6 +399,7 @@ export class TasksService {
         status: TaskStatus.FAILED,
         errorMessage: error,
         completedAt: new Date(),
+        lastStage: 'failed',
       },
     });
 

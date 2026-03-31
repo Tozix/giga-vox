@@ -57,6 +57,8 @@ function getStageLabel(stage: string | null | undefined): string {
     transcribing: 'Транскрибация',
     saving_result: 'Сохранение',
     model_loading: 'Загрузка модели',
+    completed: 'Завершено',
+    failed: 'Ошибка',
   }
   if (!stage) return '-'
   return labels[stage] || stage
