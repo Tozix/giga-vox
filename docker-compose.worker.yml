@@ -5,6 +5,8 @@ services:
       dockerfile: Dockerfile
     env_file:
       - ./worker/.env
+    environment:
+      - PYTHONUNBUFFERED=1
     restart: always
     volumes:
       - ./worker/models:/app/models

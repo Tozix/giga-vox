@@ -173,6 +173,11 @@ async def execute_transcription(
     if model_type not in config.ASR_MODELS:
         raise ValueError(f"Недопустимая модель: {model_type}")
 
+    logger.info(
+        f"Начало выполнения транскрипции: модель={model_type}, diarization={diarization_enabled}, "
+        f"speaker_mode={speaker_mode}"
+    )
+
     transcriber = await _get_or_load_transcriber(model_type)
 
     local_file_path = file_path
@@ -232,12 +237,16 @@ async def execute_transcription(
                     await progress_callback(
                         5.0, "diarization", duration_seconds=duration_seconds
                     )
+                logger.info("Начало диаризации (senko)...")
                 diarizer = await _get_or_load_diarizer()
                 diarization_segments = diarizer.diarize(
                     local_file_path,
                     speaker_mode=speaker_mode,
                     num_speakers=num_speakers,
                     max_speakers=max_speakers,
+                )
+                logger.info(
+                    f"Диаризация завершена: {len(diarization_segments)} сегментов"
                 )
                 if progress_callback:
                     await progress_callback(
@@ -335,6 +344,7 @@ async def execute_transcription(
                 await progress_callback(
                     35.0, "transcribing", duration_seconds=duration_seconds
                 )
+            logger.info("Начало транскрипции (без диаризации)...")
             result = await transcriber.transcribe(
                 local_file_path,
                 punctuation_mode=punctuation_mode,
@@ -379,7 +389,8 @@ async def execute_transcription(
 
         result_size = sys.getsizeof(str(extended_result))
         logger.info(
-            f"Результат построен: size={result_size / 1024:.1f}KB, segments={len(output_variants.get('segments', []))}"
+            f"Транскрипция завершена: size={result_size / 1024:.1f}KB, segments={len(output_variants.get('segments', []))}, "
+            f"text_len={len(normalized_text)}, duration={duration_seconds}s"
         )
 
         if progress_callback:
