@@ -33,20 +33,18 @@ class AudioTranscriberGigaAM:
                 download_root=config.MODEL_PATH,
             )
 
-            # Инициализация VAD. При проблемах с ONNX автоматически откатываемся на PyTorch-версию.
+            # Инициализация VAD. При проблемах с ONNX откатываемся на pydub silence detection.
+            # TorchScript VAD отключен — модель имеет несовместимые размеры internal state.
             use_vad_onnx = getattr(config, "USE_VAD_ONNX", True)
             try:
                 self.vad_model = load_silero_vad(onnx=use_vad_onnx, opset_version=16)
                 self.logger.info(f"VAD инициализирован (onnx={use_vad_onnx})")
             except Exception as vad_exc:
-                if use_vad_onnx:
-                    self.logger.warn(
-                        f"Не удалось загрузить VAD через ONNX: {vad_exc}. "
-                        "Переходим на PyTorch VAD."
-                    )
-                    self.vad_model = load_silero_vad(onnx=False)
-                else:
-                    raise
+                self.logger.warn(
+                    f"Не удалось загрузить Silero VAD: {vad_exc}. "
+                    "Используется pydub silence detection."
+                )
+                self.vad_model = None
             if hasattr(self.vad_model, "to"):
                 self.vad_model.to(
                     "cpu"
@@ -157,10 +155,37 @@ class AudioTranscriberGigaAM:
         merged.append((current_start, current_end))
         return merged
 
+    def _pydub_split_audio(self, audio: AudioSegment) -> List[Tuple[int, int]]:
+        """Fallback сегментация через pydub silence detection (без VAD)"""
+        chunks = []
+        try:
+            nonsilent = audio.detect_nonsilent(
+                min_silence_len=self.min_silence_len,
+                silence_thresh=self.silence_thresh,
+            )
+            for start_ms, end_ms in nonsilent:
+                current = start_ms
+                while current < end_ms:
+                    chunk_end = min(current + self.max_segment_len, end_ms)
+                    chunks.append((current, chunk_end))
+                    current = chunk_end
+        except Exception as e:
+            self.logger.warn(f"Pydub silence detection failed: {e}, using full audio")
+            total_ms = len(audio)
+            chunks = [
+                (i, min(i + self.max_segment_len, total_ms))
+                for i in range(0, total_ms, self.max_segment_len)
+            ]
+        return self._merge_neighbor_chunks(chunks) if chunks else []
+
     def _safe_split_audio(
         self, audio: AudioSegment, threshold: float = 0.5
     ) -> List[Tuple[int, int]]:
         """Разбивка аудио с использованием Silero VAD для максимальной точности"""
+        # Fallback на pydub если VAD модель не загружена
+        if self.vad_model is None:
+            return self._pydub_split_audio(audio)
+
         chunks = []
 
         # Получаем numpy array напрямую из pydub
