@@ -33,18 +33,20 @@ class AudioTranscriberGigaAM:
                 download_root=config.MODEL_PATH,
             )
 
-            # Инициализация VAD. При проблемах с ONNX откатываемся на pydub silence detection.
-            # TorchScript VAD отключен — модель имеет несовместимые размеры internal state.
+            # Инициализация VAD. При проблемах с ONNX автоматически откатываемся на PyTorch-версию.
             use_vad_onnx = getattr(config, "USE_VAD_ONNX", True)
             try:
                 self.vad_model = load_silero_vad(onnx=use_vad_onnx, opset_version=16)
                 self.logger.info(f"VAD инициализирован (onnx={use_vad_onnx})")
             except Exception as vad_exc:
-                self.logger.warn(
-                    f"Не удалось загрузить Silero VAD: {vad_exc}. "
-                    "Используется pydub silence detection."
-                )
-                self.vad_model = None
+                if use_vad_onnx:
+                    self.logger.warn(
+                        f"Не удалось загрузить VAD через ONNX: {vad_exc}. "
+                        "Переходим на PyTorch VAD."
+                    )
+                    self.vad_model = load_silero_vad(onnx=False)
+                else:
+                    raise
             if hasattr(self.vad_model, "to"):
                 self.vad_model.to(
                     "cpu"

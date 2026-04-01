@@ -511,10 +511,22 @@ class SpeakerDiarizationService:
         device = getattr(self.config, "DIARIZATION_DEVICE", "auto")
         if device == "auto" and not torch.cuda.is_available():
             device = "cpu"
-        vad_param = None if (is_arm64 or device == "cpu") else "auto"
+        vad_param = "silero"
         warmup_param = not is_arm64
         senko_ver = "?"
         try:
+            # Monkey-patch silero_vad чтобы senko использовал ONNX вместо сломанного TorchScript
+            try:
+                import silero_vad
+
+                _orig_load = silero_vad.load_silero_vad
+                silero_vad.load_silero_vad = lambda onnx=False, opset_version=16: (
+                    _orig_load(onnx=True, opset_version=opset_version)
+                )
+                self.logger.info("Diarization: patched silero_vad to force ONNX mode")
+            except Exception:
+                pass
+
             import senko
 
             senko_ver = getattr(senko, "__version__", "?")
