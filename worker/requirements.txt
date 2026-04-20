@@ -17,7 +17,8 @@ librosa
 # Пунктуация ML (опционально, для USE_ML_PUNCTUATION=True)
 transformers
 
-# Speaker diarization (senko)
+# Speaker diarization
+# senko — CPU baseline (быстрый, всегда работает)
 git+https://github.com/narcotic-sh/senko.git
 
 # Socket.IO клиент (подключение к Master)

@@ -101,6 +101,28 @@ class Config:
     DIARIZATION_STEREO_SPLIT = str_to_bool(
         os.getenv("DIARIZATION_STEREO_SPLIT", "false")
     )
+    # VAD порог чувствительности (ниже = больше речи обнаруживается, лучше для тихих спикеров).
+    DIARIZATION_VAD_THRESHOLD = float(os.getenv("DIARIZATION_VAD_THRESHOLD", "0.45"))
+    # VAD минимальная пауза между речевыми сегментами (мс). Меньше = больше разбиений.
+    DIARIZATION_VAD_MIN_SILENCE_MS = int(
+        os.getenv("DIARIZATION_VAD_MIN_SILENCE_MS", "50")
+    )
+    # VAD минимальная длительность речевого сегмента (мс). Меньше = короче реплики.
+    DIARIZATION_VAD_MIN_SPEECH_MS = int(
+        os.getenv("DIARIZATION_VAD_MIN_SPEECH_MS", "150")
+    )
+    # Senko: максимальный gap (сек) для слияния сегментов одного спикера. Меньше = больше сегментов.
+    DIARIZATION_MERGE_GAP_SEC = float(os.getenv("DIARIZATION_MERGE_GAP_SEC", "1.5"))
+    # Senko: минимальная длительность сегмента (сек). Короче — удаляются. Меньше = сохраняем короткие реплики.
+    DIARIZATION_MIN_SEGMENT_SEC = float(os.getenv("DIARIZATION_MIN_SEGMENT_SEC", "0.3"))
+    # Worker: gap для слияния одного спикера в normalize_segments_for_transcript (мс).
+    DIARIZATION_WORKER_MERGE_GAP_MS = int(
+        os.getenv("DIARIZATION_WORKER_MERGE_GAP_MS", "500")
+    )
+    # Worker: минимальная длительность реплики в normalize_segments_for_transcript (мс).
+    DIARIZATION_WORKER_MIN_TURN_MS = int(
+        os.getenv("DIARIZATION_WORKER_MIN_TURN_MS", "300")
+    )
 
     # --- Подключение к Master (Node.js backend) ---
     NODE_ID = os.getenv("NODE_ID", "")  # уникальный id ноды; пусто = auto-generate

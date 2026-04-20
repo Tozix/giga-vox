@@ -512,6 +512,7 @@ class AudioTranscriberGigaAM:
         """
         Транскрибация по заранее заданным временным сегментам (в секундах).
         Используется для diarization-first пайплайна: сначала роли, потом ASR.
+        Параллелит обработку через semaphore по аналогии с transcribe().
         """
         device = "GPU" if torch.cuda.is_available() else "CPU"
         self.logger.info(f"Используемое устройство обработки (segments): {device}")
@@ -538,76 +539,84 @@ class AudioTranscriberGigaAM:
                 )
 
                 total_duration_seconds = round(len(audio) / 1000.0, 2)
-                output_segments = []
-                raw_parts = []
-                normalized_parts = []
                 sorted_segments = sorted(
                     time_segments, key=lambda x: x.get("start", 0.0)
                 )
                 total_segments = len(sorted_segments)
-                processed_count = 0
 
-                for i, seg in enumerate(sorted_segments, start=1):
-                    start_sec = max(0.0, float(seg.get("start", 0.0)))
-                    end_sec = max(start_sec, float(seg.get("end", start_sec)))
-                    start_ms = int(start_sec * 1000)
-                    end_ms = int(end_sec * 1000)
-                    if end_ms <= start_ms:
-                        continue
+                semaphore = asyncio.Semaphore(self.max_concurrent_tasks)
+                progress_lock = asyncio.Lock()
+                completed = [0]
 
-                    # Один speaker turn может быть длиннее лимита модели, разбиваем на подкусочки
-                    chunk_texts = []
-                    cur = start_ms
-                    while cur < end_ms:
-                        sub_end = min(cur + self.max_segment_len, end_ms)
-                        segment = audio[cur:sub_end]
-                        text = await self._process_segment(
-                            segment, i, len(time_segments)
-                        )
-                        if text:
-                            chunk_texts.append(text.strip())
-                        cur = sub_end
+                async def process_turn(seg: dict, idx: int):
+                    async with semaphore:
+                        start_sec = max(0.0, float(seg.get("start", 0.0)))
+                        end_sec = max(start_sec, float(seg.get("end", start_sec)))
+                        start_ms = int(start_sec * 1000)
+                        end_ms = int(end_sec * 1000)
+                        if end_ms <= start_ms:
+                            return None
 
-                    turn_raw = self.segment_delimiter.join(chunk_texts).strip()
-                    if not turn_raw:
-                        continue
-
-                    turn_text = turn_raw
-                    if not self.is_e2e and punctuation_mode != "none":
-                        try:
-                            if self.punctuation_restorer:
-                                turn_text = (
-                                    self.punctuation_restorer.restore_punctuation(
-                                        turn_text,
-                                        mode=punctuation_mode
-                                        if punctuation_mode in ("basic", "advanced")
-                                        else "basic",
-                                    )
-                                )
-                            else:
-                                turn_text = self._basic_punctuation_restore(turn_text)
-                        except Exception as e:
-                            self.logger.warn(
-                                f"Ошибка пунктуации на сегменте [{start_sec:.2f}-{end_sec:.2f}]: {e}"
+                        chunk_texts = []
+                        cur = start_ms
+                        while cur < end_ms:
+                            sub_end = min(cur + self.max_segment_len, end_ms)
+                            segment = audio[cur:sub_end]
+                            text = await self._process_segment(
+                                segment, idx + 1, total_segments
                             )
+                            if text:
+                                chunk_texts.append(text.strip())
+                            cur = sub_end
 
-                    output_segments.append(
-                        {
+                        turn_raw = self.segment_delimiter.join(chunk_texts).strip()
+                        if not turn_raw:
+                            return None
+
+                        turn_text = turn_raw
+                        if not self.is_e2e and punctuation_mode != "none":
+                            try:
+                                if self.punctuation_restorer:
+                                    turn_text = (
+                                        self.punctuation_restorer.restore_punctuation(
+                                            turn_text,
+                                            mode=punctuation_mode
+                                            if punctuation_mode in ("basic", "advanced")
+                                            else "basic",
+                                        )
+                                    )
+                                else:
+                                    turn_text = self._basic_punctuation_restore(
+                                        turn_text
+                                    )
+                            except Exception as e:
+                                self.logger.warn(
+                                    f"Ошибка пунктуации на сегменте [{start_sec:.2f}-{end_sec:.2f}]: {e}"
+                                )
+
+                        async with progress_lock:
+                            completed[0] += 1
+                            if progress_callback:
+                                await progress_callback(completed[0], total_segments)
+
+                        return {
                             "start": round(start_sec, 3),
                             "end": round(end_sec, 3),
                             "text": turn_text,
                             "raw_text": turn_raw,
                         }
-                    )
-                    raw_parts.append(turn_raw)
-                    normalized_parts.append(turn_text)
-                    processed_count += 1
-                    if processed_count % 3 == 0 or processed_count == total_segments:
-                        self.logger.info(
-                            f"Транскрибация: {processed_count}/{total_segments} сегментов ({processed_count * 100 // total_segments}%)"
-                        )
-                    if progress_callback:
-                        await progress_callback(processed_count, total_segments)
+
+                tasks = [process_turn(seg, i) for i, seg in enumerate(sorted_segments)]
+                results = await asyncio.gather(*tasks)
+
+                output_segments = []
+                raw_parts = []
+                normalized_parts = []
+                for r in results:
+                    if r is not None:
+                        output_segments.append(r)
+                        raw_parts.append(r["raw_text"])
+                        normalized_parts.append(r["text"])
 
                 raw_text = self.segment_delimiter.join(raw_parts).strip()
                 normalized_text = self.segment_delimiter.join(normalized_parts).strip()

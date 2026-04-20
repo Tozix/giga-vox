@@ -29,6 +29,7 @@ from config.config import Config
 from logger import NestLogger
 from services.giga_am import AudioTranscriberGigaAM
 from services.speaker_diarization import SpeakerDiarizationService
+from services.audio_utils import prepare_common_wav
 from pydub import AudioSegment
 
 config = Config()
@@ -38,6 +39,21 @@ _transcribers: Dict[str, AudioTranscriberGigaAM] = {}
 _transcribers_lock = threading.Lock()
 _speaker_diarizer: Optional[SpeakerDiarizationService] = None
 _speaker_diarizer_lock = threading.Lock()
+_diarization_semaphore: Optional[threading.Semaphore] = None
+_diarization_semaphore_lock = threading.Lock()
+
+
+def _get_diarization_semaphore() -> threading.Semaphore:
+    """Returns a semaphore limiting concurrent diarization calls on CPU."""
+    global _diarization_semaphore
+    with _diarization_semaphore_lock:
+        if _diarization_semaphore is None:
+            max_par = getattr(config, "DIARIZATION_MAX_PARALLEL", 1)
+            if max_par <= 0:
+                max_par = 1
+            _diarization_semaphore = threading.Semaphore(max_par)
+            logger.info(f"Diarization semaphore initialised: max_parallel={max_par}")
+        return _diarization_semaphore
 
 
 def init_torch():
@@ -91,11 +107,17 @@ async def _get_or_load_diarizer() -> SpeakerDiarizationService:
     global _speaker_diarizer
     if _speaker_diarizer is not None:
         return _speaker_diarizer
+    sem = _get_diarization_semaphore()
+
+    def _create():
+        with sem:
+            return SpeakerDiarizationService(config)
+
     with _speaker_diarizer_lock:
         if _speaker_diarizer is not None:
             return _speaker_diarizer
         _speaker_diarizer = await asyncio.get_event_loop().run_in_executor(
-            None, SpeakerDiarizationService, config
+            None, _create
         )
     logger.info("Сервис диаризации senko загружен")
     return _speaker_diarizer
@@ -387,24 +409,10 @@ async def execute_transcription(
     if not local_file_path:
         raise ValueError("Не указан ни файл, ни URL")
 
-    try:
-        # Раннее получение длительности для прогресса по длительности аудио
-        duration_seconds: Optional[float] = None
-        if progress_callback:
-            await progress_callback(5.0, "loading_audio")
-        loop = asyncio.get_event_loop()
-        try:
-            audio_seg = await loop.run_in_executor(
-                None, lambda: AudioSegment.from_file(local_file_path)
-            )
-            duration_seconds = round(len(audio_seg) / 1000.0, 2)
-        except Exception as e:
-            logger.warn(f"Не удалось получить длительность аудио: {e}")
-        if progress_callback:
-            await progress_callback(
-                5.0, "loading_audio", duration_seconds=duration_seconds
-            )
+    common_wav_path: Optional[str] = None
+    common_wav_created = False
 
+    try:
         diarization_enabled = bool(diarization_enabled)
         speaker_mode = (
             speaker_mode if speaker_mode in ("fixed_2", "auto") else "fixed_2"
@@ -428,7 +436,24 @@ async def execute_transcription(
         normalized_text = ""
         asr_segments = []
 
+        duration_seconds: Optional[float] = None
+
         if diarization_enabled:
+            if progress_callback:
+                await progress_callback(5.0, "preparing_audio")
+            use_librosa = getattr(config, "DIARIZATION_RESAMPLE", False)
+            normalize_peak = getattr(config, "DIARIZATION_NORMALIZE_PEAK", False)
+
+            (
+                common_wav_path,
+                duration_seconds,
+                common_wav_created,
+            ) = await prepare_common_wav(
+                local_file_path,
+                normalize_peak=normalize_peak,
+                use_librosa=use_librosa,
+            )
+
             try:
                 if progress_callback:
                     await progress_callback(
@@ -436,8 +461,9 @@ async def execute_transcription(
                     )
                 logger.info("Начало диаризации (senko)...")
                 diarizer = await _get_or_load_diarizer()
+
                 diarization_segments = diarizer.diarize(
-                    local_file_path,
+                    common_wav_path,
                     speaker_mode=speaker_mode,
                     num_speakers=num_speakers,
                     max_speakers=max_speakers,
@@ -450,7 +476,6 @@ async def execute_transcription(
                         35.0, "transcribing", duration_seconds=duration_seconds
                     )
                 if diarization_segments:
-                    # Один длинный сегмент = один спикер: используем сегментацию ASR для вывода (удобнее, чем один блок на всё время).
                     single_long = (
                         len(diarization_segments) == 1
                         and (
@@ -459,12 +484,10 @@ async def execute_transcription(
                         )
                         > 60.0
                     )
-                    # Stereo split: сегменты перекрываются (L и R каналы с одинаковыми таймкодами)
-                    # — транскрибируем каждый канал отдельно, потом объединяем
                     is_stereo_split = _has_overlapping_segments(diarization_segments)
                     if single_long:
                         result = await transcriber.transcribe(
-                            local_file_path,
+                            common_wav_path,
                             punctuation_mode=punctuation_mode,
                             progress_callback=_make_transcribe_progress_cb(
                                 progress_callback, duration_seconds, 35.0, 90.0
@@ -486,7 +509,7 @@ async def execute_transcription(
                             "Stereo split: транскрибация каждого канала отдельно..."
                         )
                         result = await _transcribe_stereo_split(
-                            local_file_path,
+                            common_wav_path,
                             transcriber,
                             diarizer,
                             punctuation_mode,
@@ -496,7 +519,7 @@ async def execute_transcription(
                         raw_text = result.get("raw_text", "")
                         normalized_text = result.get("transcriptText", "")
                         asr_segments = result.get("segments", [])
-                        assigned_segments = asr_segments  # уже назначены спикеры
+                        assigned_segments = asr_segments
                         output_variants = diarizer.build_output_variants(
                             assigned_segments=assigned_segments,
                             raw_text=raw_text,
@@ -504,7 +527,7 @@ async def execute_transcription(
                         )
                     else:
                         result = await transcriber.transcribe_by_time_segments(
-                            local_file_path,
+                            common_wav_path,
                             diarization_segments,
                             punctuation_mode=punctuation_mode,
                             progress_callback=_make_transcribe_progress_cb(
@@ -524,7 +547,7 @@ async def execute_transcription(
                         )
                 else:
                     result = await transcriber.transcribe(
-                        local_file_path,
+                        common_wav_path,
                         punctuation_mode=punctuation_mode,
                         progress_callback=_make_transcribe_progress_cb(
                             progress_callback, duration_seconds, 35.0, 90.0
@@ -544,7 +567,7 @@ async def execute_transcription(
                 diarization_fallback_reason = f"senko error={diarization_error!s}"
                 logger.warn(f"Diarization fallback: {diarization_fallback_reason}")
                 result = await transcriber.transcribe(
-                    local_file_path,
+                    common_wav_path,
                     punctuation_mode=punctuation_mode,
                     progress_callback=_make_transcribe_progress_cb(
                         progress_callback, duration_seconds, 35.0, 90.0
@@ -561,6 +584,16 @@ async def execute_transcription(
                     )
                 )
         else:
+            if progress_callback:
+                await progress_callback(5.0, "loading_audio")
+            loop = asyncio.get_event_loop()
+            try:
+                audio_seg = await loop.run_in_executor(
+                    None, lambda: AudioSegment.from_file(local_file_path)
+                )
+                duration_seconds = round(len(audio_seg) / 1000.0, 2)
+            except Exception as e:
+                logger.warn(f"Не удалось получить длительность аудио: {e}")
             if progress_callback:
                 await progress_callback(
                     35.0, "transcribing", duration_seconds=duration_seconds
@@ -627,6 +660,11 @@ async def execute_transcription(
             "extended_result": extended_result,
         }
     finally:
+        if common_wav_created and common_wav_path and os.path.exists(common_wav_path):
+            try:
+                os.remove(common_wav_path)
+            except Exception:
+                pass
         if temp_file_created and local_file_path and os.path.exists(local_file_path):
             try:
                 os.remove(local_file_path)

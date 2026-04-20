@@ -354,17 +354,165 @@ class SpeakerDiarizationService:
                 continue
             start = float(asr_seg["start"])
             end = float(asr_seg["end"])
+            pieces = self._split_asr_segment_by_diarization(
+                start, end, text, diarization_segments
+            )
+            for piece in pieces:
+                mapped.append(
+                    {
+                        "start": round(piece["start"], 3),
+                        "end": round(piece["end"], 3),
+                        "text": piece["text"],
+                        "speaker_id": piece["speaker_id"],
+                        "speaker": f"SPEAKER {piece['speaker_id']}",
+                    }
+                )
+        return mapped
+
+    def _split_asr_segment_by_diarization(
+        self,
+        start: float,
+        end: float,
+        text: str,
+        diarization_segments: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """Boundary-aware assignment: split ASR segment at diarization turn boundaries."""
+        turn_boundaries = self._find_turn_boundaries(start, end, diarization_segments)
+        if len(turn_boundaries) <= 1:
             speaker = self._speaker_by_overlap(start, end, diarization_segments)
-            mapped.append(
+            return [{"start": start, "end": end, "text": text, "speaker_id": speaker}]
+
+        pieces: List[Dict[str, Any]] = []
+        for i, (t_start, t_end, speaker_id) in enumerate(turn_boundaries):
+            if t_start >= end or t_end <= start:
+                continue
+            p_start = max(t_start, start)
+            p_end = min(t_end, end)
+            if p_end <= p_start:
+                continue
+            overlap_ratio = (p_end - p_start) / (end - start)
+            text_len = len(text)
+            char_count = max(1, round(overlap_ratio * text_len))
+            words = text.split()
+            if not words:
+                continue
+            total_words = len(words)
+            if char_count >= text_len:
+                piece_text = text
+            else:
+                chars_so_far = 0
+                selected_words = []
+                for w in words:
+                    cw = len(w) + (1 if chars_so_far > 0 else 0)
+                    if chars_so_far + cw <= char_count:
+                        selected_words.append(w)
+                        chars_so_far += cw
+                    else:
+                        break
+                piece_text = " ".join(selected_words) if selected_words else ""
+            if not piece_text.strip():
+                continue
+            pieces.append(
                 {
-                    "start": round(start, 3),
-                    "end": round(end, 3),
-                    "text": text,
-                    "speaker_id": speaker,
-                    "speaker": f"SPEAKER {speaker}",
+                    "start": p_start,
+                    "end": p_end,
+                    "text": piece_text,
+                    "speaker_id": speaker_id,
                 }
             )
-        return mapped
+
+        if not pieces:
+            speaker = self._speaker_by_overlap(start, end, diarization_segments)
+            return [{"start": start, "end": end, "text": text, "speaker_id": speaker}]
+        return pieces
+
+    def _find_turn_boundaries(
+        self,
+        start: float,
+        end: float,
+        diarization_segments: List[Dict[str, Any]],
+    ) -> List[Tuple[float, float, int]]:
+        """Collect all unique turn boundaries within [start, end] with speaker info."""
+        boundary_set: List[Tuple[float, int]] = []
+        for seg in diarization_segments:
+            seg_start = float(seg["start"])
+            seg_end = float(seg["end"])
+            sid = int(seg.get("speaker_id", 1))
+            if seg_end <= start or seg_start >= end:
+                continue
+            boundary_set.append((seg_start, sid))
+            boundary_set.append((seg_end, sid))
+
+        if not boundary_set:
+            return [(start, end, 1)]
+
+        unique_times: List[float] = []
+        seen: set = set()
+        for t, _ in boundary_set:
+            if t not in seen:
+                unique_times.append(t)
+                seen.add(t)
+
+        unique_times.sort()
+        turns: List[Tuple[float, float, int]] = []
+        for i in range(len(unique_times) - 1):
+            t0 = unique_times[i]
+            t1 = unique_times[i + 1]
+            speaker = self._speaker_by_overlap(t0, t1, diarization_segments)
+            turns.append((t0, t1, speaker))
+
+        if len(unique_times) == 1:
+            turns.append(
+                (start, end, self._speaker_by_overlap(start, end, diarization_segments))
+            )
+
+        return turns
+
+    def normalize_segments_for_transcript(
+        self,
+        segments: List[Dict[str, Any]],
+        min_turn_ms: Optional[int] = None,
+        merge_gap_ms: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        """Softer merge than senko merged_segments: preserves speaker change boundaries."""
+        if min_turn_ms is None:
+            min_turn_ms = int(
+                getattr(self.config, "DIARIZATION_WORKER_MIN_TURN_MS", 300)
+            )
+        if merge_gap_ms is None:
+            merge_gap_ms = int(
+                getattr(self.config, "DIARIZATION_WORKER_MERGE_GAP_MS", 500)
+            )
+        if not segments:
+            return []
+        sorted_segs = sorted(segments, key=lambda x: x["start"])
+        merged: List[Dict[str, Any]] = []
+        current: Dict[str, Any] = {
+            "start": sorted_segs[0]["start"],
+            "end": sorted_segs[0]["end"],
+            "speaker_id": sorted_segs[0]["speaker_id"],
+        }
+        for seg in sorted_segs[1:]:
+            gap = seg["start"] - current["end"]
+            same_speaker = seg["speaker_id"] == current["speaker_id"]
+            seg_len = seg["end"] - seg["start"]
+            if (
+                same_speaker
+                and gap * 1000 <= merge_gap_ms
+                and seg_len * 1000 >= min_turn_ms
+            ):
+                current["end"] = seg["end"]
+            elif not same_speaker and seg_len * 1000 < min_turn_ms:
+                current["end"] = seg["end"]
+            else:
+                merged.append(current)
+                current = {
+                    "start": seg["start"],
+                    "end": seg["end"],
+                    "speaker_id": seg["speaker_id"],
+                }
+        merged.append(current)
+        return merged
 
     def build_output_variants(
         self,
@@ -506,6 +654,93 @@ class SpeakerDiarizationService:
             os.environ["NUMBA_DISABLE_JIT"] = "1"
         return is_arm64
 
+    def _patch_senko_params(self) -> None:
+        """Monkey-patch параметры VAD и слияния сегментов в senko для лучшего разделения спикеров."""
+        vad_threshold = float(getattr(self.config, "DIARIZATION_VAD_THRESHOLD", 0.45))
+        vad_min_silence_ms = int(
+            getattr(self.config, "DIARIZATION_VAD_MIN_SILENCE_MS", 50)
+        )
+        vad_min_speech_ms = int(
+            getattr(self.config, "DIARIZATION_VAD_MIN_SPEECH_MS", 150)
+        )
+        merge_gap_sec = float(getattr(self.config, "DIARIZATION_MERGE_GAP_SEC", 1.5))
+        min_segment_sec = float(
+            getattr(self.config, "DIARIZATION_MIN_SEGMENT_SEC", 0.3)
+        )
+
+        diarizer = self.senko_diarizer
+
+        original_perform_vad = diarizer._perform_vad
+
+        def patched_perform_vad(wav_path):
+            if diarizer.vad_model_type != "silero":
+                return original_perform_vad(wav_path)
+            diarizer._set_torch_num_threads(1)
+            wav = diarizer.read_audio_silero(wav_path)
+            speech_timestamps = diarizer.get_speech_timestamps_silero(
+                wav,
+                diarizer.vad_model_silero,
+                threshold=vad_threshold,
+                min_speech_duration_ms=vad_min_speech_ms,
+                min_silence_duration_ms=vad_min_silence_ms,
+                return_seconds=False,
+            )
+            sample_rate = 16000
+            segments = []
+            for ts in speech_timestamps:
+                start_sec = float(ts["start"]) / sample_rate
+                end_sec = float(ts["end"]) / sample_rate
+                segments.append((start_sec, end_sec))
+            diarizer._set_torch_num_threads()
+            return segments
+
+        diarizer._perform_vad = patched_perform_vad
+
+        def patched_merge_segments(segments):
+            merged_segments = []
+            current_segment = None
+            for segment in segments:
+                if current_segment is None:
+                    current_segment = dict(segment)
+                else:
+                    if (
+                        current_segment["speaker"] == segment["speaker"]
+                        and segment["start"] - current_segment["end"] <= merge_gap_sec
+                    ):
+                        current_segment["end"] = segment["end"]
+                    else:
+                        merged_segments.append(current_segment)
+                        current_segment = dict(segment)
+            if current_segment is not None:
+                merged_segments.append(current_segment)
+
+            i = 0
+            while i < len(merged_segments):
+                segment = merged_segments[i]
+                if segment["end"] - segment["start"] <= min_segment_sec:
+                    if i > 0 and i < len(merged_segments) - 1:
+                        prev_segment = merged_segments[i - 1]
+                        next_segment = merged_segments[i + 1]
+                        if prev_segment["speaker"] == next_segment["speaker"]:
+                            prev_segment["end"] = next_segment["end"]
+                            merged_segments.pop(i + 1)
+                    merged_segments.pop(i)
+                else:
+                    i += 1
+
+            return merged_segments
+
+        diarizer._merge_segments = patched_merge_segments
+
+        self.logger.info(
+            "Senko patched: vad_threshold=%.2f, min_silence=%dms, min_speech=%dms, merge_gap=%.1fs, min_seg=%.2fs",
+            vad_threshold,
+            vad_min_silence_ms,
+            vad_min_speech_ms,
+            merge_gap_sec,
+            min_segment_sec,
+        )
+
     def _init_senko(self) -> None:
         is_arm64 = self._auto_numba_jit_guard()
         device = getattr(self.config, "DIARIZATION_DEVICE", "auto")
@@ -543,6 +778,8 @@ class SpeakerDiarizationService:
                     "Senko Diarizer: mer_cos=%.3f (reduce over-merging)", mer_cos
                 )
             self.senko_diarizer = senko.Diarizer(**diarizer_kw)
+
+            self._patch_senko_params()
         except Exception as e:
             arch = platform.machine().lower()
             hint = ""
