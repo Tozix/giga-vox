@@ -15,21 +15,6 @@ from config.config import Config
 from logger import NestLogger
 from services.audio_utils import _is_already_16k_mono_wav_fast
 
-_global_diarization_semaphore: Optional["threading.Semaphore"] = None
-_global_diarization_semaphore_lock = threading.Lock()
-
-
-def _get_global_diarization_semaphore() -> "threading.Semaphore":
-    """Глобальный семафор для ограничения параллельных diarize()-вызовов."""
-    global _global_diarization_semaphore
-    with _global_diarization_semaphore_lock:
-        if _global_diarization_semaphore is None:
-            max_par = getattr(Config, "DIARIZATION_MAX_PARALLEL", 1)
-            if max_par <= 0:
-                max_par = 1
-            _global_diarization_semaphore = threading.Semaphore(max_par)
-        return _global_diarization_semaphore
-
 
 def _load_audio_pydub(audio_path: str) -> AudioSegment:
     """Загрузка через pydub (как сейчас)."""
@@ -186,14 +171,12 @@ class SpeakerDiarizationService:
                     self.logger.warn("Failed to force oracle_num: %s", e)
 
             diarization_result = None
-            diar_sem = _get_global_diarization_semaphore()
             try:
-                with diar_sem:
-                    diarization_result = self.senko_diarizer.diarize(
-                        tmp_path,
-                        accurate=use_accurate,
-                        generate_colors=False,
-                    )
+                diarization_result = self.senko_diarizer.diarize(
+                    tmp_path,
+                    accurate=use_accurate,
+                    generate_colors=False,
+                )
             except Exception as e:
                 err_str = str(e)
                 if use_librosa and (
@@ -205,12 +188,11 @@ class SpeakerDiarizationService:
                     )
                     _prepare_wav_mono_pydub(audio_path, tmp_path, normalize_peak)
                     try:
-                        with diar_sem:
-                            diarization_result = self.senko_diarizer.diarize(
-                                tmp_path,
-                                accurate=use_accurate,
-                                generate_colors=False,
-                            )
+                        diarization_result = self.senko_diarizer.diarize(
+                            tmp_path,
+                            accurate=use_accurate,
+                            generate_colors=False,
+                        )
                     except Exception:
                         raise e
                 else:
@@ -311,15 +293,12 @@ class SpeakerDiarizationService:
             right.export(right_path, format="wav")
 
             self.logger.info("Diarization: режим stereo split (L=спикер 1, R=спикер 2)")
-            diar_sem = _get_global_diarization_semaphore()
-            with diar_sem:
-                res_l = self.senko_diarizer.diarize(
-                    left_path, accurate=False, generate_colors=False
-                )
-            with diar_sem:
-                res_r = self.senko_diarizer.diarize(
-                    right_path, accurate=False, generate_colors=False
-                )
+            res_l = self.senko_diarizer.diarize(
+                left_path, accurate=False, generate_colors=False
+            )
+            res_r = self.senko_diarizer.diarize(
+                right_path, accurate=False, generate_colors=False
+            )
             segs_l = (res_l or {}).get("merged_segments") or []
             segs_r = (res_r or {}).get("merged_segments") or []
 
