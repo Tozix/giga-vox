@@ -19,6 +19,7 @@ import queue
 import os
 import signal
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Set, Tuple
@@ -45,6 +46,7 @@ from services.task_executor import (
     preload_models,
     close_models,
     execute_transcription,
+    get_runtime_limits,
 )
 
 config = Config()
@@ -84,6 +86,7 @@ out_queue: queue.Queue = queue.Queue()
 
 # Состояние в потоке сокета (только там и меняется)
 _active_jobs = 0
+_running_jobs = 0
 _running_tasks: Set[str] = set()
 _socket_state_lock = threading.Lock()
 
@@ -92,7 +95,7 @@ _cancelled_tasks: Set[str] = set()
 _cancelled_lock = threading.Lock()
 
 _shutdown_event = threading.Event()
-_worker_ready = threading.Event()  # блокирует приём задач до завершения preload
+_worker_ready = threading.Event()
 
 # Буфер результатов при разрыве соединения
 _pending_results: List[Dict[str, Any]] = []
@@ -107,23 +110,34 @@ sio = socketio.AsyncClient(
     engineio_logger=False,
 )
 
+_cpu_usage_lock = threading.Lock()
+_last_cpu_pct = 0.0
+
 
 def _resource_snapshot() -> ResourceSnapshot:
     with _socket_state_lock:
-        jobs = _active_jobs
+        active = _active_jobs
+        running = _running_jobs
+    with _cpu_usage_lock:
+        cpu_pct = _last_cpu_pct
     return ResourceSnapshot(
         cpu_cores=config.NODE_CPU_LIMIT_CORES or os.cpu_count() or 1,
         mem_total_mb=config.NODE_MEM_LIMIT_MB
         or (psutil.virtual_memory().total // (1024 * 1024)),
         mem_available_mb=psutil.virtual_memory().available // (1024 * 1024),
-        active_jobs=jobs,
+        active_jobs=active,
+        running_jobs=running,
         max_queue=config.NODE_MAX_QUEUE,
+        cpu_usage_pct=cpu_pct,
     )
 
 
 async def _send_heartbeat():
     """Фоновая задача для отправки heartbeat (только в потоке сокета)."""
+    global _last_cpu_pct
     while not _shutdown_event.is_set():
+        with _cpu_usage_lock:
+            _last_cpu_pct = psutil.cpu_percent(interval=0.1)
         if sio.connected:
             try:
                 snapshot = _resource_snapshot()
@@ -183,10 +197,42 @@ async def disconnect():
     logger.warn("Соединение с Master разорвано")
 
 
+def _is_cancelled(task_id: str) -> bool:
+    with _cancelled_lock:
+        return task_id in _cancelled_tasks
+
+
+def _should_accept_job() -> bool:
+    """CPU-aware admission control."""
+    limits = get_runtime_limits()
+    max_jobs = limits.get("max_concurrent_jobs", config.CONCURRENT_TASKS)
+
+    with _socket_state_lock:
+        active = _active_jobs
+        running = _running_jobs
+
+    if active >= config.NODE_MAX_QUEUE:
+        return False
+    if active >= max_jobs:
+        return False
+
+    cpu_pct = psutil.cpu_percent(interval=None)
+    cpu_cores = os.cpu_count() or 4
+    target_util = cpu_cores * 0.85
+    if running >= int(target_util):
+        logger.info(
+            f"Admission: отклонена задача (CPU {cpu_pct:.0f}%, running={running}, "
+            f"active={active}, max={max_jobs})"
+        )
+        return False
+
+    return True
+
+
 @sio.on("task_offer", namespace="/ws/node")
 async def on_task_offer(data: Dict[str, Any]):
     """Принимаем задачу и кладём в очередь воркеру. Сокет-поток не блокируется."""
-    global _active_jobs, _running_tasks
+    global _active_jobs
 
     if not _worker_ready.is_set():
         try:
@@ -209,21 +255,22 @@ async def on_task_offer(data: Dict[str, Any]):
         logger.error(f"Невалидный payload задачи: {e}")
         return
 
+    if not _should_accept_job():
+        try:
+            await sio.emit(
+                "task_reject",
+                TaskRejectPayload(
+                    task_id=offer.task_id,
+                    attempt=offer.attempt,
+                    reason="cpu saturated",
+                ).model_dump(),
+                namespace="/ws/node",
+            )
+        except Exception:
+            pass
+        return
+
     with _socket_state_lock:
-        if _active_jobs >= config.NODE_MAX_QUEUE:
-            try:
-                await sio.emit(
-                    "task_reject",
-                    TaskRejectPayload(
-                        task_id=offer.task_id,
-                        attempt=offer.attempt,
-                        reason="queue full",
-                    ).model_dump(),
-                    namespace="/ws/node",
-                )
-            except Exception:
-                pass
-            return
         _active_jobs += 1
         _running_tasks.add(offer.task_id)
 
@@ -257,7 +304,7 @@ async def on_task_cancel(data: Dict[str, Any]):
 
 async def _bridge_worker_output(loop: asyncio.AbstractEventLoop):
     """Читает из out_queue и шлёт progress/result/failed в сокет. Работает в потоке сокета."""
-    global _active_jobs, _running_tasks
+    global _active_jobs, _running_jobs
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     while not _shutdown_event.is_set():
         try:
@@ -277,6 +324,13 @@ async def _bridge_worker_output(loop: asyncio.AbstractEventLoop):
             except Exception:
                 pass
         elif kind == "result":
+            with _socket_state_lock:
+                _active_jobs = max(0, _active_jobs - 1)
+                _running_jobs = max(0, _running_jobs - 1)
+                _running_tasks.discard(task_id)
+            with _cancelled_lock:
+                _cancelled_tasks.discard(task_id)
+
             import sys
 
             payload_size = sys.getsizeof(str(payload))
@@ -284,11 +338,6 @@ async def _bridge_worker_output(loop: asyncio.AbstractEventLoop):
                 f"Отправка результата {task_id} размером {payload_size / 1024:.1f}KB"
             )
             success = await _emit_with_ack("task_result", payload)
-            with _socket_state_lock:
-                _active_jobs = max(0, _active_jobs - 1)
-                _running_tasks.discard(task_id)
-            with _cancelled_lock:
-                _cancelled_tasks.discard(task_id)
             if success:
                 logger.info(f"Задача {task_id} успешно завершена и подтверждена")
             else:
@@ -303,23 +352,19 @@ async def _bridge_worker_output(loop: asyncio.AbstractEventLoop):
                         f"Задача {task_id} завершена, ACK не получен, результат в буфере"
                     )
         elif kind == "failed":
-            await _emit_with_ack("task_failed", payload)
             with _socket_state_lock:
                 _active_jobs = max(0, _active_jobs - 1)
+                _running_jobs = max(0, _running_jobs - 1)
                 _running_tasks.discard(task_id)
             with _cancelled_lock:
                 _cancelled_tasks.discard(task_id)
+            await _emit_with_ack("task_failed", payload)
 
 
 def _build_connect_url(base_url: str, token: str, node_id: str) -> str:
     parsed = urlparse(base_url)
     query = urlencode({"token": token, "nodeId": node_id})
     return urlunparse(parsed._replace(query=query))
-
-
-def _is_cancelled(task_id: str) -> bool:
-    with _cancelled_lock:
-        return task_id in _cancelled_tasks
 
 
 async def _socket_loop():
@@ -339,131 +384,129 @@ async def _socket_loop():
     await sio.disconnect()
 
 
+async def _process_task(offer: TaskOfferPayload):
+    """Обрабатывает одну задачу."""
+    global _running_jobs
+
+    async def progress_cb(pct: float, stage: str, **kwargs: Any):
+        if _is_cancelled(offer.task_id):
+            raise asyncio.CancelledError()
+        p = TaskProgressPayload(
+            task_id=offer.task_id,
+            attempt=offer.attempt,
+            progress_pct=pct,
+            stage=stage,
+            duration_seconds=kwargs.get("duration_seconds"),
+        )
+        out_queue.put(("progress", p.model_dump(exclude_none=True)))
+
+    try:
+        with _socket_state_lock:
+            _running_jobs += 1
+        result = await execute_transcription(
+            audio_url=offer.audio_url,
+            punctuation_mode=offer.punctuation_mode,
+            model=offer.model,
+            diarization_enabled=offer.diarization_enabled,
+            speaker_mode=offer.speaker_mode,
+            num_speakers=offer.num_speakers,
+            max_speakers=offer.max_speakers,
+            progress_callback=progress_cb,
+        )
+        logger.info(
+            f"Задача {offer.task_id}: транскрипция завершена, "
+            f"text_len={result['text_length']}, processing_time={result['processing_time']}s"
+        )
+        res = TaskResultPayload(
+            task_id=offer.task_id,
+            attempt=offer.attempt,
+            transcript_text=result["transcript_text"],
+            text_length=result["text_length"],
+            processing_time=result["processing_time"],
+            duration_seconds=result.get("duration_seconds"),
+            extended_result=result["extended_result"],
+        )
+        logger.info(f"Задача {offer.task_id}: отправка результата на Master...")
+        out_queue.put(("result", res.model_dump()))
+    except asyncio.CancelledError:
+        fail = TaskFailedPayload(
+            task_id=offer.task_id,
+            attempt=offer.attempt,
+            error="Task cancelled",
+        )
+        out_queue.put(("failed", fail.model_dump()))
+    except aiohttp.ClientResponseError as e:
+        if e.status == 404:
+            msg = (
+                "Аудиофайл задачи недоступен (404). "
+                "Возможно, задача уже обработана или файл удалён на мастер-ноде."
+            )
+        else:
+            msg = f"Ошибка загрузки аудио: {e.status} {e.message}"
+        logger.error(f"Задача {offer.task_id}: {msg}")
+        out_queue.put(
+            (
+                "failed",
+                TaskFailedPayload(
+                    task_id=offer.task_id,
+                    attempt=offer.attempt,
+                    error=msg,
+                ).model_dump(),
+            )
+        )
+    except Exception as e:
+        logger.error(
+            f"Ошибка при выполнении задачи {offer.task_id}: {e}", exc_info=True
+        )
+        fail = TaskFailedPayload(
+            task_id=offer.task_id,
+            attempt=offer.attempt,
+            error=str(e),
+        )
+        out_queue.put(("failed", fail.model_dump()))
+    finally:
+        with _socket_state_lock:
+            _running_jobs = max(0, _running_jobs - 1)
+
+
+async def worker_coro():
+    """Основная корутина воркера."""
+    await preload_models()
+    limits = get_runtime_limits()
+    max_workers = limits.get("max_concurrent_jobs", config.CONCURRENT_TASKS)
+    logger.info(
+        f"Worker ready: модели загружены, приём задач открыт, max_workers={max_workers}"
+    )
+    _worker_ready.set()
+
+    thread_pool = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
+    task_futures: Set[concurrent.futures.Future] = set()
+
+    while not _shutdown_event.is_set():
+        try:
+            offer = offer_queue.get_nowait()
+        except queue.Empty:
+            await asyncio.sleep(0.1)
+            continue
+        if offer is None:
+            break
+        logger.info(f"Воркер забрал задачу {offer.task_id} из очереди, запуск...")
+        future = thread_pool.submit(asyncio.run, _process_task(offer))
+        task_futures.add(future)
+        future.add_done_callback(task_futures.discard)
+
+    for f in concurrent.futures.as_completed(task_futures):
+        try:
+            f.result()
+        except Exception:
+            pass
+
+
 def _worker_loop():
-    """Поток воркера: забирает задачи из offer_queue и выполняет транскрибцию (блокирующе)."""
-    _worker_ready.clear()  # сброс готовности при рестарте
+    """Поток воркера: запускает worker_coro."""
+    _worker_ready.clear()
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
-
-    def run_task_in_thread(offer: TaskOfferPayload):
-        """Запускает задачу в отдельном потоке со своим event loop."""
-        task_loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(task_loop)
-        try:
-            task_loop.run_until_complete(_process_task(offer))
-        finally:
-            task_loop.close()
-
-    async def _process_task(offer: TaskOfferPayload):
-        async def progress_cb(pct: float, stage: str, **kwargs: Any):
-            if _is_cancelled(offer.task_id):
-                raise asyncio.CancelledError()
-            p = TaskProgressPayload(
-                task_id=offer.task_id,
-                attempt=offer.attempt,
-                progress_pct=pct,
-                stage=stage,
-                duration_seconds=kwargs.get("duration_seconds"),
-            )
-            out_queue.put(("progress", p.model_dump(exclude_none=True)))
-
-        try:
-            result = await execute_transcription(
-                audio_url=offer.audio_url,
-                punctuation_mode=offer.punctuation_mode,
-                model=offer.model,
-                diarization_enabled=offer.diarization_enabled,
-                speaker_mode=offer.speaker_mode,
-                num_speakers=offer.num_speakers,
-                max_speakers=offer.max_speakers,
-                progress_callback=progress_cb,
-            )
-            logger.info(
-                f"Задача {offer.task_id}: транскрипция завершена, "
-                f"text_len={result['text_length']}, processing_time={result['processing_time']}s"
-            )
-            res = TaskResultPayload(
-                task_id=offer.task_id,
-                attempt=offer.attempt,
-                transcript_text=result["transcript_text"],
-                text_length=result["text_length"],
-                processing_time=result["processing_time"],
-                duration_seconds=result.get("duration_seconds"),
-                extended_result=result["extended_result"],
-            )
-            logger.info(f"Задача {offer.task_id}: отправка результата на Master...")
-            out_queue.put(("result", res.model_dump()))
-        except asyncio.CancelledError:
-            fail = TaskFailedPayload(
-                task_id=offer.task_id,
-                attempt=offer.attempt,
-                error="Task cancelled",
-            )
-            out_queue.put(("failed", fail.model_dump()))
-        except aiohttp.ClientResponseError as e:
-            if e.status == 404:
-                msg = (
-                    "Аудиофайл задачи недоступен (404). "
-                    "Возможно, задача уже обработана или файл удалён на мастер-ноде."
-                )
-            else:
-                msg = f"Ошибка загрузки аудио: {e.status} {e.message}"
-            logger.error(f"Задача {offer.task_id}: {msg}")
-            out_queue.put(
-                (
-                    "failed",
-                    TaskFailedPayload(
-                        task_id=offer.task_id,
-                        attempt=offer.attempt,
-                        error=msg,
-                    ).model_dump(),
-                )
-            )
-        except Exception as e:
-            logger.error(
-                f"Ошибка при выполнении задачи {offer.task_id}: {e}", exc_info=True
-            )
-            fail = TaskFailedPayload(
-                task_id=offer.task_id,
-                attempt=offer.attempt,
-                error=str(e),
-            )
-            out_queue.put(("failed", fail.model_dump()))
-
-    async def worker_coro():
-        await preload_models()
-        _worker_ready.set()
-        logger.info("Worker ready: модели загружены, приём задач открыт")
-        max_workers = max(1, int(config.CONCURRENT_TASKS))
-        logger.info(f"Thread pool: max_workers={max_workers}")
-        thread_pool = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
-        task_futures: Set[concurrent.futures.Future] = set()
-
-        while not _shutdown_event.is_set():
-            try:
-                offer = offer_queue.get_nowait()
-            except queue.Empty:
-                await asyncio.sleep(0.5)
-                continue
-            if offer is None:
-                break
-            logger.info(f"Воркер забрал задачу {offer.task_id} из очереди, запуск...")
-            future = thread_pool.submit(run_task_in_thread, offer)
-            task_futures.add(future)
-            future.add_done_callback(task_futures.discard)
-
-        for f in concurrent.futures.as_completed(task_futures):
-            try:
-                f.result()
-            except Exception:
-                pass
-
-        for f in concurrent.futures.as_completed(task_futures):
-            try:
-                f.result()
-            except Exception:
-                pass
-
     try:
         loop.run_until_complete(worker_coro())
     finally:
@@ -488,7 +531,6 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
-        # Яд для воркера, чтобы он вышел из offer_queue.get()
         offer_queue.put(None)
         out_queue.put(None)
         worker_thread.join(timeout=5)

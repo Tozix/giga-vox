@@ -66,6 +66,13 @@ class Config:
     USE_SEGMENT_DELIMITERS = str_to_bool(os.getenv("USE_SEGMENT_DELIMITERS", "False"))
     USE_FP16 = str_to_bool(os.getenv("USE_FP16", "False"))
     CONCURRENT_TASKS = int(os.getenv("CONCURRENT_TASKS", "1"))
+    MAX_CONCURRENT_JOBS = int(
+        os.getenv("MAX_CONCURRENT_JOBS", "").strip()
+        or os.getenv("CONCURRENT_TASKS", "1")
+    )
+    _asr_seg_par = os.getenv("ASR_SEGMENT_PARALLELISM", "").strip()
+    ASR_SEGMENT_PARALLELISM = int(_asr_seg_par) if _asr_seg_par else -1
+    DIARIZATION_MAX_PARALLEL = int(os.getenv("DIARIZATION_MAX_PARALLEL", "1"))
     USE_VAD_ONNX = str_to_bool(os.getenv("USE_VAD_ONNX", "True"))
     VAD_MERGE_GAP_MS = int(os.getenv("VAD_MERGE_GAP_MS", "500"))
     # TORCH_NUM_THREADS: 0 = использовать все доступные CPU (рекомендуется для senko на многопроцессорном сервере)
@@ -123,6 +130,50 @@ class Config:
     DIARIZATION_WORKER_MIN_TURN_MS = int(
         os.getenv("DIARIZATION_WORKER_MIN_TURN_MS", "300")
     )
+
+    @staticmethod
+    def compute_runtime_limits() -> dict:
+        """Вычисляет согласованные лимиты параллелизма на всех уровнях.
+
+        Вызывается один раз при старте. Возвращает словарь с лимитами,
+        который используется init_torch(), task_executor и giga_am.
+        """
+        n_cpu = os.cpu_count() or 4
+        max_jobs = max(1, Config.MAX_CONCURRENT_JOBS)
+
+        asr_par = Config.ASR_SEGMENT_PARALLELISM
+        if asr_par <= 0:
+            asr_par = 1 if max_jobs > 1 else max(1, min(n_cpu, 4))
+
+        diar_par = max(1, Config.DIARIZATION_MAX_PARALLEL)
+
+        has_cuda = False
+        try:
+            import torch as _torch
+
+            has_cuda = _torch.cuda.is_available()
+        except Exception:
+            pass
+
+        torch_threads = Config.TORCH_NUM_THREADS
+        if torch_threads <= 0:
+            torch_threads = max(1, n_cpu // max_jobs)
+
+        total = torch_threads * max_jobs
+        if total > n_cpu and not has_cuda:
+            torch_threads = max(1, n_cpu // max_jobs)
+
+        limits = {
+            "max_concurrent_jobs": max_jobs,
+            "asr_segment_parallelism": asr_par,
+            "diarization_max_parallel": diar_par,
+            "torch_threads_per_job": torch_threads,
+            "total_cpu_capacity": torch_threads * max_jobs,
+            "cpu_count": n_cpu,
+            "has_cuda": has_cuda,
+        }
+        logger.info(f"Runtime limits: {limits}")
+        return limits
 
     # --- Подключение к Master (Node.js backend) ---
     NODE_ID = os.getenv("NODE_ID", "")  # уникальный id ноды; пусто = auto-generate

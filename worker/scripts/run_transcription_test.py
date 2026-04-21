@@ -5,6 +5,7 @@
 Запуск из корня воркера:
   python scripts/run_transcription_test.py /path/to/audio.wav --diarization --num-speakers 2
   python scripts/run_transcription_test.py /path/to/audio.mp3 --no-diarization
+  python scripts/run_transcription_test.py /path/to/audio.wav --parallel 4
 
 Проверяет диаризацию: при включённой диаризации без fallback выводит предупреждение, если обнаружен только один спикер.
 """
@@ -17,6 +18,8 @@ import json
 import os
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import List
 
 _worker_root = os.path.realpath(os.path.join(os.path.dirname(__file__), ".."))
 if _worker_root not in sys.path:
@@ -63,6 +66,17 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=0,
         help="Сколько сегментов показать (0 = не показывать)",
+    )
+    p.add_argument(
+        "--parallel",
+        type=int,
+        default=0,
+        help="Число параллельных прогонов (0 = последовательный). Для benchmark.",
+    )
+    p.add_argument(
+        "--compare",
+        action="store_true",
+        help="Показать сравнение parallel=1 vs parallel=N",
     )
     args = p.parse_args()
     if args.no_diarization:
@@ -115,6 +129,71 @@ def _print_summary(segments: list):
     print(f"  Speaker changes: {boundaries}")
 
 
+async def _run_single(
+    audio_path: str,
+    diarization: bool,
+    speaker_mode: str,
+    punctuation: str,
+    model: str,
+    num_speakers: int | None,
+    max_speakers: int | None,
+) -> dict:
+    start = time.perf_counter()
+    result = await execute_transcription(
+        file_path=audio_path,
+        punctuation_mode=punctuation,
+        model=model,
+        diarization_enabled=diarization,
+        speaker_mode=speaker_mode,
+        num_speakers=num_speakers,
+        max_speakers=max_speakers,
+    )
+    elapsed = time.perf_counter() - start
+    return {"elapsed": elapsed, "result": result}
+
+
+def _run_parallel(
+    audio_path: str,
+    diarization: bool,
+    speaker_mode: str,
+    punctuation: str,
+    model: str,
+    num_speakers: int | None,
+    max_speakers: int | None,
+    parallel: int,
+) -> List[dict]:
+    """Параллельный прогон через ThreadPoolExecutor."""
+    with ThreadPoolExecutor(max_workers=parallel) as executor:
+        futures = [
+            executor.submit(
+                asyncio.run,
+                _run_single(
+                    audio_path,
+                    diarization,
+                    speaker_mode,
+                    punctuation,
+                    model,
+                    num_speakers,
+                    max_speakers,
+                ),
+            )
+            for _ in range(parallel)
+        ]
+        results = []
+        for f in as_completed(futures):
+            results.append(f.result())
+        return results
+
+
+def _print_stage_timing(stage_timing: dict):
+    print(f"\n=== STAGE TIMING ===")
+    total = sum(v for v in stage_timing.values() if isinstance(v, (int, float)))
+    for stage, secs in sorted(stage_timing.items()):
+        pct = (secs / total * 100) if total > 0 else 0
+        print(f"  {stage:25s}: {secs:6.2f}s ({pct:4.1f}%)")
+    print(f"  {'TOTAL':25s}: {total:6.2f}s")
+
+
 def main() -> None:
     args = parse_args()
     if not os.path.isfile(args.audio_path):
@@ -135,6 +214,125 @@ def main() -> None:
         print(f"  num_speakers={args.num_speakers}")
     if args.max_speakers:
         print(f"  max_speakers={args.max_speakers}")
+
+    parallel = args.parallel
+    if parallel <= 1:
+        parallel = 0
+
+    if parallel > 0 and args.compare:
+        print(f"\n=== COMPARE: parallel=1 vs parallel={parallel} ===")
+        print("Running sequential (1 job)...")
+        seq_result = asyncio.run(
+            _run_single(
+                args.audio_path,
+                args.diarization,
+                args.speaker_mode,
+                args.punctuation,
+                model,
+                args.num_speakers,
+                args.max_speakers,
+            )
+        )
+        seq_elapsed = seq_result["elapsed"]
+        seq_ext = seq_result["result"].get("extended_result") or {}
+        seq_stages = seq_ext.get("stage_timing") or {}
+        seq_wall = seq_elapsed
+        seq_rt = (
+            seq_result["result"].get("duration_seconds", 0) / seq_elapsed
+            if seq_result["result"].get("duration_seconds")
+            else None
+        )
+
+        print(f"\n--- Sequential (1 job) ---")
+        print(f"  wall_time: {seq_wall:.1f}s")
+        if seq_rt:
+            print(f"  RTF:       {seq_rt:.3f}")
+        _print_stage_timing(seq_stages)
+
+        print(f"\nRunning parallel ({parallel} jobs)...")
+        para_results = _run_parallel(
+            args.audio_path,
+            args.diarization,
+            args.speaker_mode,
+            args.punctuation,
+            model,
+            args.num_speakers,
+            args.max_speakers,
+            parallel,
+        )
+
+        para_elapseds = [r["elapsed"] for r in para_results]
+        para_wall = max(para_elapseds)
+        para_avg = sum(para_elapseds) / len(para_elapseds)
+        para_ext = para_results[0]["result"].get("extended_result") or {}
+        para_stages = para_ext.get("stage_timing") or {}
+        para_duration = para_results[0]["result"].get("duration_seconds")
+        para_rt = para_duration / para_wall if para_duration else None
+
+        print(f"\n--- Parallel ({parallel} jobs) ---")
+        print(f"  wall_time (max): {para_wall:.1f}s")
+        print(f"  wall_time (avg): {para_avg:.1f}s")
+        print(f"  throughput:       {parallel / para_wall:.2f} jobs/s")
+        if para_rt:
+            print(f"  RTF:              {para_rt:.3f}")
+        _print_stage_timing(para_stages)
+
+        speedup = seq_wall / para_wall if para_wall > 0 else 0
+        print(f"\n=== COMPARISON ===")
+        print(f"  Speedup (wall):  {speedup:.2f}x")
+        print(f"  Throughput gain: {(parallel / seq_wall * para_wall):.2f}x")
+        sys.exit(0)
+
+    if parallel > 0:
+        print(f"\n=== PARALLEL BENCHMARK (N={parallel}) ===")
+        results = _run_parallel(
+            args.audio_path,
+            args.diarization,
+            args.speaker_mode,
+            args.punctuation,
+            model,
+            args.num_speakers,
+            args.max_speakers,
+            parallel,
+        )
+        elapseds = [r["elapsed"] for r in results]
+        wall = max(elapseds)
+        avg = sum(elapseds) / len(elapseds)
+        throughput = parallel / wall if wall > 0 else 0
+        ext = results[0]["result"].get("extended_result") or {}
+        diar = ext.get("diarization") or {}
+        segs = ext.get("segments") or []
+        duration = results[0]["result"].get("duration_seconds")
+
+        print(f"  wall_time (max): {wall:.1f}s")
+        print(f"  wall_time (avg): {avg:.1f}s")
+        print(f"  throughput:       {throughput:.2f} jobs/s")
+        print(f"  duration:         {duration}s")
+        if duration:
+            print(f"  RTF:              {duration / wall:.3f}")
+        _print_stage_timing(ext.get("stage_timing") or {})
+
+        print(f"\n=== DIARIZATION ===")
+        print(f"  pipeline:        {diar.get('pipeline', '?')}")
+        print(f"  diar_segs:       {diar.get('diarization_segments_count', 0)}")
+        print(f"  assigned_segs:   {diar.get('assigned_segments_count', 0)}")
+
+        if segs:
+            speakers = _count_unique_speakers(segs)
+            print(f"\n=== SPEAKERS ({len(speakers)}) ===")
+            stats = _speaker_stats(segs)
+            for sid in sorted(stats.keys()):
+                cnt, dur = stats[sid]
+                print(f"  SPEAKER {sid}: {cnt} turns, {_fmt_dur(dur)}")
+            turns_list = [s for s in segs if "speaker_id" in s]
+            changes = sum(
+                1
+                for i in range(len(turns_list) - 1)
+                if turns_list[i].get("speaker_id")
+                != turns_list[i + 1].get("speaker_id")
+            )
+            print(f"  speaker_changes: {changes}")
+        sys.exit(0)
 
     start_wall = time.perf_counter()
     try:
@@ -163,7 +361,6 @@ def main() -> None:
     segs = ext.get("segments") or []
     rtf = elapsed / duration_sec if duration_sec else None
 
-    # === TIMING ===
     print(f"\n=== TIMING ===")
     print(f"  wall_time:  {elapsed:.1f}s")
     if duration_sec:
@@ -176,7 +373,10 @@ def main() -> None:
         print(f"  diar_time:  ~{diar_time:.1f}s")
     print(f"  segments:    {len(segs)}")
 
-    # === DIARIZATION CONFIG ===
+    stage_timing = ext.get("stage_timing") or {}
+    if stage_timing:
+        _print_stage_timing(stage_timing)
+
     print(f"\n=== DIARIZATION ===")
     print(f"  pipeline:        {diar.get('pipeline', '?')}")
     print(f"  diar_segs:       {diar.get('diarization_segments_count', 0)}")
@@ -184,7 +384,6 @@ def main() -> None:
     if diar.get("fallback_reason"):
         print(f"  fallback:       {diar.get('fallback_reason')[:80]}")
 
-    # === SPEAKERS ===
     if segs:
         speakers = _count_unique_speakers(segs)
         stats = _speaker_stats(segs)
@@ -200,7 +399,6 @@ def main() -> None:
         )
         print(f"  speaker_changes: {changes}")
 
-    # === SEGMENTS (optional) ===
     if args.segments > 0 and segs:
         print(f"\n=== SEGMENTS (first {args.segments}) ===")
         for i, s in enumerate(segs[: args.segments]):
@@ -214,7 +412,6 @@ def main() -> None:
         if len(segs) > args.segments:
             print(f"  ... and {len(segs) - args.segments} more")
 
-    # === SPEAKER TEXT ===
     if not args.json:
         speaker_text = ext.get("speaker_text") or ""
         if speaker_text:
@@ -225,7 +422,6 @@ def main() -> None:
         else:
             print(f"\n=== SPEAKER TEXT === (empty)")
 
-    # === JSON ===
     if args.json:
         print("\n=== JSON ===")
         print(
@@ -241,6 +437,7 @@ def main() -> None:
                     "assigned_segs": diar.get("assigned_segments_count", 0),
                     "speakers": len(_count_unique_speakers(segs)),
                     "turns": len(segs),
+                    "stage_timing": {k: round(v, 3) for k, v in stage_timing.items()},
                     "speaker_stats": {
                         f"SPEAKER {sid}": {"turns": cnt, "dur": round(dur, 1)}
                         for sid, (cnt, dur) in _speaker_stats(segs).items()
@@ -260,7 +457,6 @@ def main() -> None:
             )
         )
 
-    # === WARNINGS ===
     if args.diarization and args.check_speakers and not diar.get("fallback_reason"):
         speakers = _count_unique_speakers(segs)
         if len(speakers) <= 1 and segs:

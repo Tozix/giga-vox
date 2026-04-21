@@ -29,7 +29,9 @@ class ResourceSnapshot(BaseModel):
     mem_total_mb: int = 0
     mem_available_mb: int = 0
     active_jobs: int = 0
+    running_jobs: int = 0
     max_queue: int = 4
+    cpu_usage_pct: float = 0.0
 
 
 class NodeMessage(BaseModel):
