@@ -31,7 +31,6 @@ from logger import NestLogger
 from services.giga_am import AudioTranscriberGigaAM
 from services.speaker_diarization import (
     SpeakerDiarizationService,
-    _get_global_diarization_semaphore,
 )
 from services.audio_utils import prepare_common_wav
 from pydub import AudioSegment
@@ -44,6 +43,18 @@ _transcribers_lock = threading.Lock()
 _speaker_diarizer: Optional[SpeakerDiarizationService] = None
 _speaker_diarizer_lock = threading.Lock()
 _runtime_limits: Dict[str, Any] = {}
+_diarization_semaphore: Optional[threading.Semaphore] = None
+_diarization_semaphore_lock = threading.Lock()
+
+
+def _get_diarization_semaphore() -> threading.Semaphore:
+    """Semphore limiting concurrent diarize() calls on CPU."""
+    global _diarization_semaphore
+    with _diarization_semaphore_lock:
+        if _diarization_semaphore is None:
+            max_par = max(1, getattr(Config, "DIARIZATION_MAX_PARALLEL", 1))
+            _diarization_semaphore = threading.Semaphore(max_par)
+    return _diarization_semaphore
 
 
 def init_torch() -> None:
@@ -517,7 +528,7 @@ async def execute_transcription(
                 tick("diarization")
                 diarizer = await _get_or_load_diarizer()
 
-                sem = _get_global_diarization_semaphore()
+                sem = _get_diarization_semaphore()
                 with sem:
                     diarization_segments = diarizer.diarize(
                         common_wav_path,
