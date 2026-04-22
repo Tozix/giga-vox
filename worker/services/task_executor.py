@@ -269,11 +269,15 @@ def _should_use_asr_first_for_backend(
     if backend != "senko":
         return False
 
+    # Для senko asr-first полезен на действительно дробных, частых диалогах.
+    # Если сделать пороги слишком мягкими, умеренно-пошаговые звонки начинают
+    # схлопываться в длинные ASR-куски и assignment теряет короткие ответы.
     return (
-        p25_turn < 1.6
-        or short_ratio >= 0.40
-        or turns_per_min >= 16.0
-        or (median_turn < 2.6 and short_ratio >= 0.28)
+        p25_turn < 0.95
+        or short_ratio >= 0.50
+        or turns_per_min >= 17.0
+        or (median_turn < 2.4 and short_ratio >= 0.33)
+        or (p25_turn < 1.15 and turns_per_min >= 15.0)
     )
 
 

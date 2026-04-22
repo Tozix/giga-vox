@@ -2321,7 +2321,10 @@ class SpeakerDiarizationService:
             text,
             aligned_pieces,
         )
-        if sentence_pieces and self._is_reasonable_split(sentence_pieces, end - start):
+        if sentence_pieces and (
+            self._is_reasonable_split(sentence_pieces, end - start)
+            or self._is_reasonable_backchannel_split(sentence_pieces, end - start)
+        ):
             return sentence_pieces
 
         if not self._should_attempt_word_split(text, aligned_pieces):
@@ -2435,9 +2438,91 @@ class SpeakerDiarizationService:
             return False
 
         if len(text.split()) < 6:
-            return False
+            return self._has_backchannel_split_candidate(text, pieces)
 
         return True
+
+    @staticmethod
+    def _normalize_short_utterance_text(text: str) -> str:
+        normalized = (text or "").strip().lower().replace("ё", "е")
+        normalized = re.sub(r'["«»“”„‟\[\](){}]', " ", normalized)
+        normalized = re.sub(r"[-–—]+", " ", normalized)
+        normalized = re.sub(r"[^\w\s]", " ", normalized, flags=re.UNICODE)
+        normalized = re.sub(r"\s+", " ", normalized).strip()
+        return normalized
+
+    @classmethod
+    def _is_backchannel_text(cls, text: str) -> bool:
+        normalized = cls._normalize_short_utterance_text(text)
+        if not normalized:
+            return False
+
+        tokens = normalized.split()
+        if len(tokens) > 4:
+            return False
+
+        exact = {
+            "угу",
+            "ага",
+            "да",
+            "да да",
+            "не не",
+            "понял",
+            "поняла",
+            "понятно",
+            "ясно",
+            "слушаю",
+            "алло",
+            "хорошо",
+            "ладно",
+            "добрый день",
+            "на связи",
+            "все",
+            "все все",
+        }
+        if normalized in exact:
+            return True
+
+        if (
+            tokens[0] in {"да", "угу", "ага", "не", "понял", "поняла"}
+            and len(tokens) <= 3
+        ):
+            return True
+
+        return False
+
+    def _has_backchannel_split_candidate(
+        self,
+        text: str,
+        pieces: List[Dict[str, Any]],
+    ) -> bool:
+        if len(pieces) < 2:
+            return False
+
+        durations = [
+            max(0.0, float(piece["end"]) - float(piece["start"])) for piece in pieces
+        ]
+        secondary_duration = sum(durations) - max(durations or [0.0])
+        if secondary_duration < 0.25:
+            return False
+
+        sentence_chunks = self._split_text_into_sentence_chunks(text)
+        if len(sentence_chunks) > 1 and any(
+            self._is_backchannel_text(chunk) for chunk in sentence_chunks
+        ):
+            return True
+
+        words = (text or "").split()
+        if not words or len(words) > 4:
+            return False
+
+        prefixes = [" ".join(words[:1]), " ".join(words[:2])]
+        suffixes = [" ".join(words[-1:]), " ".join(words[-2:])]
+        return any(
+            self._is_backchannel_text(candidate)
+            for candidate in [*prefixes, *suffixes]
+            if candidate.strip()
+        )
 
     def _should_attempt_word_split(
         self,
@@ -2491,6 +2576,43 @@ class SpeakerDiarizationService:
             return False
 
         return len({int(piece.get("speaker_id", 1)) for piece in pieces}) > 1
+
+    def _is_reasonable_backchannel_split(
+        self,
+        pieces: List[Dict[str, Any]],
+        total_duration: float,
+    ) -> bool:
+        if len(pieces) < 2:
+            return False
+
+        if len(pieces) > 6:
+            return False
+
+        total_duration = max(0.0, float(total_duration))
+        if total_duration <= 0.0:
+            return False
+
+        unique_speakers = {int(piece.get("speaker_id", 1)) for piece in pieces}
+        if len(unique_speakers) < 2:
+            return False
+
+        if not any(
+            self._is_backchannel_text(str(piece.get("text", ""))) for piece in pieces
+        ):
+            return False
+
+        durations = [
+            max(0.0, float(piece.get("end", 0.0)) - float(piece.get("start", 0.0)))
+            for piece in pieces
+        ]
+        min_duration = min(durations) if durations else 0.0
+        if min_duration < 0.2:
+            return False
+
+        if (min_duration / total_duration) < 0.03 and min_duration < 0.6:
+            return False
+
+        return True
 
     def _assign_sentences_by_diarization(
         self,
