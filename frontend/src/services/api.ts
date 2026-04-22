@@ -4,6 +4,7 @@ import type {
   CreateTokenRequest,
   LoginRequest,
   LoginResponse,
+  MonitoringSummaryResponse,
   PunctuationMode,
   AsrModel,
   ProfileResponse,
@@ -144,6 +145,11 @@ class ApiService {
       params: { page, limit, ...(status ? { status } : {}) },
       timeout: 30000,
     })
+    return res.data
+  }
+
+  async getMonitoringSummary(): Promise<MonitoringSummaryResponse> {
+    const res = await this.api.get<MonitoringSummaryResponse>('/api/v1/transcription/monitoring')
     return res.data
   }
 

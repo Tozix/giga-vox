@@ -149,6 +149,17 @@ export interface QueueStateResponse {
   nodes: WorkerQueueState[]
 }
 
+export interface MonitoringSummaryResponse {
+  activeTasks: TaskResponse[]
+  stats: {
+    total: number
+    pending: number
+    processing: number
+    completed: number
+    failed: number
+  }
+}
+
 export type PunctuationMode = 'none' | 'basic' | 'pro'
 
 // Diarization segment

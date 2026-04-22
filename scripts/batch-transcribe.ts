@@ -173,14 +173,17 @@ function printSummary(results: TaskResult[], scriptTimeSec: number) {
   console.log(`  Успешно                 : ${completed.length}`)
   console.log(`  С ошибками              : ${failed.length}`)
   console.log('────────────────────────────────────────')
-  console.log(`  Общая длительность аудио : ${formatSeconds(totalDuration)}`)
-  console.log(`  Общее время обработки    : ${formatSeconds(totalProcessing)}`)
-  console.log(`  Общее время скрипта      : ${formatSeconds(scriptTimeSec)}`)
+  console.log(`  Общая длительность аудио      : ${formatSeconds(totalDuration)}`)
+  console.log(`  Суммарное время обработки (seq): ${formatSeconds(totalProcessing)}`)
+  console.log(`  Реальное время (wall-clock)    : ${formatSeconds(scriptTimeSec)}`)
   console.log('════════════════════════════════════════\n')
 
   if (totalDuration > 0) {
-    console.log(`  RTF (Real-Time Factor)   : ${(totalProcessing / totalDuration).toFixed(3)}`)
-    console.log(`  Пропускная способность   : ${(totalDuration / scriptTimeSec).toFixed(1)}x реального времени\n`)
+    const rtfSeq = totalProcessing / totalDuration
+    const rtfParallel = scriptTimeSec / totalDuration
+    console.log(`  RTF (одной задачи)             : ${rtfSeq.toFixed(3)}`)
+    console.log(`  RTF (параллельный)             : ${rtfParallel.toFixed(3)}`)
+    console.log(`  Пропускная способность          : ${(totalDuration / scriptTimeSec).toFixed(1)}x реального времени\n`)
   }
 
   if (failed.length > 0) {

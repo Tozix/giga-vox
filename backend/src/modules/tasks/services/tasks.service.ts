@@ -296,6 +296,81 @@ export class TasksService {
     return result;
   }
 
+  private monitoringCache: {
+    data: any;
+    expiresAt: number;
+  } | null = null;
+  private static readonly MONITORING_CACHE_TTL_MS = 2000;
+
+  async getMonitoringSummary() {
+    const now = Date.now();
+    if (this.monitoringCache && this.monitoringCache.expiresAt > now) {
+      return this.monitoringCache.data;
+    }
+
+    const activeWhere = {
+      status: { in: [TaskStatus.PENDING, TaskStatus.PROCESSING] },
+    };
+
+    const [activeTasks, groups] = await Promise.all([
+      this.prisma.transcriptionTask.findMany({
+        where: activeWhere,
+        orderBy: { createdAt: 'desc' },
+        select: {
+          taskId: true,
+          status: true,
+          createdAt: true,
+          startedAt: true,
+          assignedNodeId: true,
+          progressPct: true,
+          lastStage: true,
+          audioUrl: true,
+          filePath: true,
+          fileSize: true,
+          durationSeconds: true,
+          errorMessage: true,
+          token: {
+            select: { name: true },
+          },
+        },
+      }),
+      this.prisma.transcriptionTask.groupBy({
+        by: ['status'],
+        _count: true,
+      }),
+    ]);
+
+    const stats = {
+      total: 0,
+      pending: 0,
+      processing: 0,
+      completed: 0,
+      failed: 0,
+    };
+    for (const g of groups) {
+      const count = g._count;
+      stats.total += count;
+      if (g.status === TaskStatus.COMPLETED) stats.completed = count;
+      else if (g.status === TaskStatus.FAILED) stats.failed = count;
+      else if (g.status === TaskStatus.PENDING) stats.pending = count;
+      else if (g.status === TaskStatus.PROCESSING) stats.processing = count;
+    }
+
+    const tasksWithTokenName = activeTasks.map((t: any) => ({
+      ...t,
+      tokenName: t.token?.name ?? null,
+    }));
+
+    const result = { activeTasks: tasksWithTokenName, stats };
+
+    this.monitoringCache = {
+      data: result,
+      expiresAt: now + TasksService.MONITORING_CACHE_TTL_MS,
+    };
+
+    return result;
+  }
+
   /**
    * Получить все задачи без фильтра по токену (для мониторинга)
    */

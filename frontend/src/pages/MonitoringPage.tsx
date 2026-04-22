@@ -1,5 +1,5 @@
 import { apiService } from '@/services/api'
-import type { QueueStateResponse, TaskResponse, TaskStatus } from '@/types/api'
+import type { MonitoringSummaryResponse, QueueStateResponse, TaskResponse, TaskStatus } from '@/types/api'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 
@@ -90,6 +90,7 @@ const defaultFilters: Filters = {
 export const MonitoringPage = () => {
   const [tasks, setTasks] = useState<TaskResponse[]>([])
   const [queueState, setQueueState] = useState<QueueStateResponse['nodes']>([])
+  const [stats, setStats] = useState<MonitoringSummaryResponse['stats']>({ total: 0, pending: 0, processing: 0, completed: 0, failed: 0 })
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [now, setNow] = useState(Date.now())
@@ -100,25 +101,37 @@ export const MonitoringPage = () => {
   const consecutiveErrors = useRef(0)
 
   const fetchData = useCallback(async () => {
+    let hadError = false
+
     try {
-      const statusFilter = filters.statuses.length > 0 ? filters.statuses.join(',') : undefined
-      const [allTasks, queue] = await Promise.all([
-        apiService.getAllTasks(1, 200, statusFilter),
-        apiService.getQueueState(),
-      ])
-      setTasks(allTasks.data)
-      setQueueState(queue.nodes)
+      const summary = await apiService.getMonitoringSummary()
+      setTasks(summary.activeTasks)
+      setStats(summary.stats)
       setError('')
-      consecutiveErrors.current = 0
     } catch (e: any) {
-      const msg = e.response?.data?.message || e.message || 'Ошибка загрузки'
+      const msg = e.response?.data?.message || e.message || 'Ошибка загрузки задач'
       setError(msg)
+      hadError = true
       consecutiveErrors.current++
-      console.warn('Monitoring fetch error:', msg)
-    } finally {
-      setLoading(false)
+      console.warn('Monitoring summary error:', msg)
     }
-  }, [filters.statuses])
+
+    try {
+      const queue = await apiService.getQueueState()
+      setQueueState(queue.nodes)
+    } catch (e: any) {
+      console.warn('Queue state error:', e.message)
+      if (!hadError) {
+        hadError = true
+        consecutiveErrors.current++
+      }
+    }
+
+    if (!hadError) {
+      consecutiveErrors.current = 0
+    }
+    setLoading(false)
+  }, [])
 
   useEffect(() => {
     fetchData()
@@ -142,14 +155,6 @@ export const MonitoringPage = () => {
     const interval = setInterval(() => setNow(Date.now()), 1000)
     return () => clearInterval(interval)
   }, [])
-
-  const stats = useMemo(() => {
-    const pending = tasks.filter((t) => t.status === 'PENDING')
-    const processing = tasks.filter((t) => t.status === 'PROCESSING')
-    const completed = tasks.filter((t) => t.status === 'COMPLETED')
-    const failed = tasks.filter((t) => t.status === 'FAILED')
-    return { total: tasks.length, pending: pending.length, processing: processing.length, completed: completed.length, failed: failed.length }
-  }, [tasks])
 
   const workers = useMemo(() => {
     const ids = new Set<string>()
@@ -267,7 +272,7 @@ export const MonitoringPage = () => {
         <div>
           <h1 className="text-2xl font-bold text-white">Мониторинг</h1>
           <p className="mt-1 text-sm text-gray-500">
-            {filteredTasks.length} из {tasks.length} задач{error ? ' • Данные могут быть устаревшими' : ''}
+            {filteredTasks.length} активных из {stats.total} задач{error ? ' • Данные могут быть устаревшими' : ''}
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -408,7 +413,8 @@ export const MonitoringPage = () => {
               {(Object.keys(STATUS_COLORS) as TaskStatus[]).map((status) => {
                 const s = STATUS_COLORS[status]
                 const isActive = filters.statuses.includes(status)
-                const count = tasks.filter((t) => t.status === status).length
+                const countMap: Record<string, number> = stats
+                const count = countMap[status.toLowerCase()] ?? 0
                 return (
                   <button
                     key={status}

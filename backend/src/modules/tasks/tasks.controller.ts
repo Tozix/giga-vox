@@ -31,6 +31,7 @@ import { CreateTaskDto } from './models/create-task.dto';
 import { TaskResponseDto } from './models/task-response.dto';
 import { TaskStatsResponseDto } from './models/task-stats-response.dto';
 import { TasksPaginateDto } from './models/tasks-paginate.dto';
+import { MonitoringSummaryDto } from './models/monitoring-summary.dto';
 import { TasksService } from './services/tasks.service';
 
 /**
@@ -384,6 +385,25 @@ export class TasksController {
   async getStats(): Promise<TaskStatsResponseDto> {
     const stats = await this.tasksService.getStatistics();
     return Object.assign(new TaskStatsResponseDto(), stats);
+  }
+
+  /**
+   * Легковесный эндпоинт для мониторинга: только активные задачи + статистика
+   */
+  @Get('monitoring')
+  @ApiOperation({
+    summary: 'Сводка для мониторинга',
+    description:
+      'Возвращает активные задачи (PENDING + PROCESSING) и агрегированную статистику по статусам. ' +
+      'Оптимизирован для частого поллинга: кэшируется на 2 сек, не загружает завершённые задачи.',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'Активные задачи и статистика',
+    type: MonitoringSummaryDto,
+  })
+  async getMonitoringSummary(): Promise<MonitoringSummaryDto> {
+    return this.tasksService.getMonitoringSummary();
   }
 
   /**
