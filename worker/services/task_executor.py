@@ -260,13 +260,13 @@ def _should_use_asr_first_for_backend(
     if _should_use_asr_first(turn_profile):
         return True
 
-    if backend != "senko":
-        return False
-
     median_turn = float(turn_profile.get("median_turn_sec", 0.0))
     p25_turn = float(turn_profile.get("p25_turn_sec", 0.0))
     short_ratio = float(turn_profile.get("short_turn_ratio", 0.0))
     turns_per_min = float(turn_profile.get("turns_per_min", 0.0))
+
+    if backend != "senko":
+        return False
 
     return (
         p25_turn < 1.6

@@ -162,6 +162,19 @@ class Config:
     DIARIZATION_AUTO_SCORE_TARGET = float(
         os.getenv("DIARIZATION_AUTO_SCORE_TARGET", "0.78")
     )
+    DIARIZATION_PROBE_ENABLED = str_to_bool(
+        os.getenv("DIARIZATION_PROBE_ENABLED", "true")
+    )
+    DIARIZATION_PROBE_WINDOW_SEC = float(
+        os.getenv("DIARIZATION_PROBE_WINDOW_SEC", "20")
+    )
+    DIARIZATION_PROBE_MAX_WINDOWS = int(os.getenv("DIARIZATION_PROBE_MAX_WINDOWS", "2"))
+    DIARIZATION_PROBE_MIN_DURATION_SEC = float(
+        os.getenv("DIARIZATION_PROBE_MIN_DURATION_SEC", "60")
+    )
+    DIARIZATION_PROBE_FAST_MARGIN = float(
+        os.getenv("DIARIZATION_PROBE_FAST_MARGIN", "0.03")
+    )
     DIARIZATION_AUTO_ORDER_CPU = os.getenv(
         "DIARIZATION_AUTO_ORDER_CPU", "senko,pyannote_rs,wespeaker"
     )

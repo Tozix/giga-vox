@@ -141,35 +141,212 @@ class SpeakerDiarizationService:
                 num_speakers=num_speakers,
                 max_speakers=max_speakers,
             )
+        audio_profile = self._build_audio_profile(audio_path)
+        runtime_profile = self._build_runtime_profile()
+        selected_backend = self.backend
+        candidate_scores: List[Dict[str, Any]] = []
+        probe_selection: Dict[str, Any] = {}
+
+        if self.backend == "pyannote_rs":
+            probe_candidates = ["pyannote_rs", "senko", "wespeaker"]
+            probe_result = self._select_backend_by_probes(
+                audio_path=audio_path,
+                candidates=probe_candidates,
+                speaker_mode=speaker_mode,
+                num_speakers=num_speakers,
+                max_speakers=max_speakers,
+                audio_profile=audio_profile,
+                runtime_profile=runtime_profile,
+            )
+            if probe_result is not None:
+                selected_backend = str(
+                    probe_result.get("selected_backend") or self.backend
+                )
+                candidate_scores = list(probe_result.get("candidate_scores") or [])
+                probe_selection = dict(probe_result.get("probe_selection") or {})
+                self.logger.info(
+                    "Probe selected backend=%s for requested=%s (%s)",
+                    selected_backend,
+                    self.backend,
+                    probe_selection.get("decision", "no-decision"),
+                )
+
+        started_at = time.perf_counter()
         segments = self._diarize_via_backend(
-            backend=self.backend,
+            backend=selected_backend,
             audio_path=audio_path,
             speaker_mode=speaker_mode,
             num_speakers=num_speakers,
             max_speakers=max_speakers,
         )
+        elapsed = time.perf_counter() - started_at
         metrics = self._collect_diarization_metrics(
             segments=segments,
             speaker_mode=speaker_mode,
             num_speakers=num_speakers,
             max_speakers=max_speakers,
-            audio_profile=None,
+            audio_profile=audio_profile,
         )
-        self._set_last_diarization_debug(
-            {
-                "backend": self.backend,
-                "selected_backend": self.backend,
-                "candidate_scores": [
+        if candidate_scores:
+            updated = False
+            for item in candidate_scores:
+                if str(item.get("backend")) == selected_backend:
+                    item["score"] = metrics["score"]
+                    item["metrics"] = metrics
+                    item["segments"] = len(segments)
+                    item["full_time_sec"] = round(elapsed, 3)
+                    item["selected"] = True
+                    updated = True
+                    break
+            if not updated:
+                candidate_scores.append(
                     {
-                        "backend": self.backend,
+                        "backend": selected_backend,
                         "score": metrics["score"],
                         "metrics": metrics,
                         "segments": len(segments),
+                        "time_sec": round(elapsed, 3),
+                        "selected": True,
                     }
-                ],
-                "backend_hints": dict(self._last_backend_hints),
-                "runtime_profile": self._build_runtime_profile(),
-                "audio_profile": {},
+                )
+        else:
+            candidate_scores = [
+                {
+                    "backend": selected_backend,
+                    "score": metrics["score"],
+                    "metrics": metrics,
+                    "segments": len(segments),
+                    "time_sec": round(elapsed, 3),
+                    "selected": True,
+                }
+            ]
+        selected_hints = dict(self._last_backend_hints)
+
+        availability = runtime_profile.get("availability", {})
+        pyannote_rs_low_switch = (
+            selected_backend == "pyannote_rs"
+            and speaker_mode == "fixed_2"
+            and float(metrics.get("switches_per_min", 0.0)) < 6.0
+        )
+        should_try_fallback = selected_backend == "pyannote_rs" and (
+            pyannote_rs_low_switch
+            or not self._check_diarization_quality(
+                segments,
+                speaker_mode,
+                num_speakers,
+                max_speakers,
+            )
+        )
+        if should_try_fallback:
+            fallback_backend = "wespeaker"
+            fallback_availability = availability.get(
+                fallback_backend,
+                {"available": False, "reason": "недоступен"},
+            )
+            if fallback_availability.get("available", False):
+                self.logger.info(
+                    "Explicit backend pyannote_rs scored %.3f (switches/min=%.2f), trying %s fallback",
+                    float(metrics.get("score", 0.0)),
+                    float(metrics.get("switches_per_min", 0.0)),
+                    fallback_backend,
+                )
+                fallback_started_at = time.perf_counter()
+                try:
+                    fallback_segments = self._diarize_via_backend(
+                        backend=fallback_backend,
+                        audio_path=audio_path,
+                        speaker_mode=speaker_mode,
+                        num_speakers=num_speakers,
+                        max_speakers=max_speakers,
+                    )
+                    fallback_elapsed = time.perf_counter() - fallback_started_at
+                    fallback_metrics = self._collect_diarization_metrics(
+                        segments=fallback_segments,
+                        speaker_mode=speaker_mode,
+                        num_speakers=num_speakers,
+                        max_speakers=max_speakers,
+                        audio_profile=None,
+                    )
+                    candidate_scores.append(
+                        {
+                            "backend": fallback_backend,
+                            "score": fallback_metrics["score"],
+                            "metrics": fallback_metrics,
+                            "segments": len(fallback_segments),
+                            "time_sec": round(fallback_elapsed, 3),
+                        }
+                    )
+
+                    fallback_more_conversational = (
+                        float(fallback_metrics.get("switches_per_min", 0.0))
+                        > float(metrics.get("switches_per_min", 0.0)) + 2.0
+                    )
+                    prefer_fallback = pyannote_rs_low_switch
+
+                    if (
+                        prefer_fallback
+                        or fallback_more_conversational
+                        or (
+                            float(fallback_metrics.get("score", 0.0))
+                            > float(metrics.get("score", 0.0)) + 0.03
+                        )
+                    ):
+                        previous_score = float(metrics.get("score", 0.0))
+                        previous_switches = float(metrics.get("switches_per_min", 0.0))
+                        selected_backend = fallback_backend
+                        segments = fallback_segments
+                        metrics = fallback_metrics
+                        selected_hints = dict(self._last_backend_hints)
+                        self.logger.info(
+                            "Quality fallback selected backend=%s (score %.3f -> %.3f, switches/min %.2f -> %.2f)",
+                            fallback_backend,
+                            previous_score,
+                            float(fallback_metrics.get("score", 0.0)),
+                            previous_switches,
+                            float(fallback_metrics.get("switches_per_min", 0.0)),
+                        )
+                    else:
+                        self._set_backend_hints(selected_hints)
+                except Exception as exc:
+                    fallback_elapsed = time.perf_counter() - fallback_started_at
+                    candidate_scores.append(
+                        {
+                            "backend": fallback_backend,
+                            "score": 0.0,
+                            "metrics": {},
+                            "segments": 0,
+                            "time_sec": round(fallback_elapsed, 3),
+                            "error": str(exc),
+                        }
+                    )
+                    self._set_backend_hints(selected_hints)
+                    self.logger.warn(
+                        "Quality fallback backend=%s failed: %s",
+                        fallback_backend,
+                        exc,
+                    )
+            else:
+                candidate_scores.append(
+                    {
+                        "backend": fallback_backend,
+                        "score": 0.0,
+                        "metrics": {},
+                        "segments": 0,
+                        "skipped": True,
+                        "reason": fallback_availability.get("reason", "недоступен"),
+                    }
+                )
+
+        self._set_backend_hints(selected_hints)
+        self._set_last_diarization_debug(
+            {
+                "backend": self.backend,
+                "selected_backend": selected_backend,
+                "candidate_scores": candidate_scores,
+                "backend_hints": selected_hints,
+                "runtime_profile": runtime_profile,
+                "audio_profile": audio_profile,
+                "probe_selection": probe_selection,
             }
         )
         return segments
@@ -196,6 +373,75 @@ class SpeakerDiarizationService:
         best_score = -1.0
         selected_backend: Optional[str] = None
         candidate_scores: List[Dict[str, Any]] = []
+
+        probe_result = self._select_backend_by_probes(
+            audio_path=audio_path,
+            candidates=candidates,
+            speaker_mode=speaker_mode,
+            num_speakers=num_speakers,
+            max_speakers=max_speakers,
+            audio_profile=audio_profile,
+            runtime_profile=runtime_profile,
+        )
+        if probe_result is not None:
+            selected_backend = str(probe_result.get("selected_backend") or "") or None
+            candidate_scores = list(probe_result.get("candidate_scores") or [])
+            probe_selection = dict(probe_result.get("probe_selection") or {})
+            if selected_backend:
+                self.logger.info(
+                    "Auto probe selected backend=%s (%s)",
+                    selected_backend,
+                    probe_selection.get("decision", "no-decision"),
+                )
+                started_at = time.perf_counter()
+                segments = self._diarize_via_backend(
+                    backend=selected_backend,
+                    audio_path=audio_path,
+                    speaker_mode=speaker_mode,
+                    num_speakers=num_speakers,
+                    max_speakers=max_speakers,
+                    skip_refinement=selected_backend != "senko",
+                )
+                elapsed = time.perf_counter() - started_at
+                metrics = self._collect_diarization_metrics(
+                    segments=segments,
+                    speaker_mode=speaker_mode,
+                    num_speakers=num_speakers,
+                    max_speakers=max_speakers,
+                    audio_profile=audio_profile,
+                )
+                updated = False
+                for item in candidate_scores:
+                    if str(item.get("backend")) == selected_backend:
+                        item["score"] = metrics["score"]
+                        item["metrics"] = metrics
+                        item["segments"] = len(segments)
+                        item["full_time_sec"] = round(elapsed, 3)
+                        item["selected"] = True
+                        updated = True
+                        break
+                if not updated:
+                    candidate_scores.append(
+                        {
+                            "backend": selected_backend,
+                            "score": metrics["score"],
+                            "metrics": metrics,
+                            "segments": len(segments),
+                            "time_sec": round(elapsed, 3),
+                            "selected": True,
+                        }
+                    )
+                self._set_last_diarization_debug(
+                    {
+                        "backend": "auto",
+                        "selected_backend": selected_backend,
+                        "candidate_scores": candidate_scores,
+                        "audio_profile": audio_profile,
+                        "runtime_profile": runtime_profile,
+                        "probe_selection": probe_selection,
+                    }
+                )
+                return segments
 
         for backend in candidates:
             availability = runtime_profile.get("availability", {}).get(
@@ -561,6 +807,254 @@ class SpeakerDiarizationService:
             order.insert(1 if order and order[0] == "senko" else 0, "pyannote_audio")
 
         return order
+
+    def _select_probe_windows(self, duration_sec: float) -> List[Tuple[float, float]]:
+        window_sec = max(
+            8.0,
+            float(getattr(self.config, "DIARIZATION_PROBE_WINDOW_SEC", 20.0)),
+        )
+        max_windows = max(
+            1,
+            int(getattr(self.config, "DIARIZATION_PROBE_MAX_WINDOWS", 2)),
+        )
+        duration_sec = max(0.0, float(duration_sec))
+        if duration_sec <= 0.0:
+            return []
+        if duration_sec <= window_sec * 1.2:
+            return [(0.0, duration_sec)]
+
+        fractions = [0.18, 0.55, 0.82]
+        windows: List[Tuple[float, float]] = []
+        for frac in fractions:
+            if len(windows) >= max_windows:
+                break
+            start = max(
+                0.0,
+                min(
+                    duration_sec - window_sec,
+                    (duration_sec * frac) - (window_sec / 2.0),
+                ),
+            )
+            end = min(duration_sec, start + window_sec)
+            if end - start < 5.0:
+                continue
+            if windows and abs(start - windows[-1][0]) < (window_sec * 0.5):
+                continue
+            windows.append((round(start, 3), round(end, 3)))
+
+        if not windows:
+            start = max(0.0, (duration_sec - window_sec) / 2.0)
+            windows.append(
+                (round(start, 3), round(min(duration_sec, start + window_sec), 3))
+            )
+        return windows
+
+    def _build_probe_clips(
+        self,
+        audio_path: str,
+        windows: List[Tuple[float, float]],
+    ) -> List[Tuple[str, float, Tuple[float, float]]]:
+        if not windows:
+            return []
+
+        audio = _load_audio_pydub(audio_path)
+        clips: List[Tuple[str, float, Tuple[float, float]]] = []
+        for start_sec, end_sec in windows:
+            clip = audio[int(start_sec * 1000) : int(end_sec * 1000)]
+            clip_duration = len(clip) / 1000.0
+            if clip_duration < 5.0:
+                continue
+            clip_path = tempfile.mktemp(suffix=".wav")
+            clip.export(clip_path, format="wav")
+            clips.append((clip_path, clip_duration, (start_sec, end_sec)))
+        return clips
+
+    @staticmethod
+    def _effective_probe_score(
+        metrics: Dict[str, Any],
+        speaker_mode: str,
+        duration_sec: float,
+    ) -> float:
+        score = float(metrics.get("score", 0.0))
+        if speaker_mode != "fixed_2":
+            return score
+
+        switches_per_min = float(metrics.get("switches_per_min", 0.0))
+        penalty = 0.0
+        if duration_sec >= 12.0 and switches_per_min < 6.0:
+            penalty += min(0.25, ((6.0 - switches_per_min) / 6.0) * 0.25)
+        if duration_sec >= 12.0 and switches_per_min < 4.0:
+            penalty += 0.08
+        return max(0.0, score - penalty)
+
+    def _select_backend_by_probes(
+        self,
+        audio_path: str,
+        candidates: List[str],
+        speaker_mode: str,
+        num_speakers: Optional[int],
+        max_speakers: Optional[int],
+        audio_profile: Dict[str, Any],
+        runtime_profile: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        if not bool(getattr(self.config, "DIARIZATION_PROBE_ENABLED", True)):
+            return None
+
+        duration_sec = float((audio_profile or {}).get("duration_sec") or 0.0)
+        probe_min_duration = float(
+            getattr(self.config, "DIARIZATION_PROBE_MIN_DURATION_SEC", 180.0)
+        )
+        if duration_sec < probe_min_duration:
+            return None
+        windows = self._select_probe_windows(duration_sec)
+        if not windows:
+            return None
+
+        probe_clips = self._build_probe_clips(audio_path, windows)
+        if not probe_clips:
+            return None
+
+        availability = (runtime_profile or {}).get("availability", {})
+        margin = max(
+            0.0,
+            float(getattr(self.config, "DIARIZATION_PROBE_FAST_MARGIN", 0.03)),
+        )
+        if duration_sec >= 300.0:
+            margin = max(margin, 0.08)
+        probe_results: List[Dict[str, Any]] = []
+
+        try:
+            for backend in candidates:
+                availability_info = availability.get(
+                    backend, {"available": True, "reason": ""}
+                )
+                if not availability_info.get("available", True):
+                    probe_results.append(
+                        {
+                            "backend": backend,
+                            "score": 0.0,
+                            "time_sec": 0.0,
+                            "rtf": 0.0,
+                            "segments": 0,
+                            "probe_windows": 0,
+                            "skipped": True,
+                            "reason": availability_info.get("reason", "недоступен"),
+                        }
+                    )
+                    continue
+
+                scores: List[float] = []
+                elapsed_values: List[float] = []
+                rtf_values: List[float] = []
+                segments_total = 0
+                last_error = ""
+
+                for clip_path, clip_duration, _window in probe_clips:
+                    started_at = time.perf_counter()
+                    try:
+                        segments = self._diarize_via_backend(
+                            backend=backend,
+                            audio_path=clip_path,
+                            speaker_mode=speaker_mode,
+                            num_speakers=num_speakers,
+                            max_speakers=max_speakers,
+                            skip_refinement=backend == "senko",
+                        )
+                    except Exception as exc:
+                        last_error = str(exc)
+                        continue
+
+                    elapsed = time.perf_counter() - started_at
+                    metrics = self._collect_diarization_metrics(
+                        segments=segments,
+                        speaker_mode=speaker_mode,
+                        num_speakers=num_speakers,
+                        max_speakers=max_speakers,
+                        audio_profile={"duration_sec": clip_duration},
+                    )
+                    scores.append(
+                        self._effective_probe_score(
+                            metrics,
+                            speaker_mode=speaker_mode,
+                            duration_sec=clip_duration,
+                        )
+                    )
+                    elapsed_values.append(elapsed)
+                    rtf_values.append(elapsed / max(clip_duration, 1e-6))
+                    segments_total += len(segments)
+
+                if scores:
+                    probe_results.append(
+                        {
+                            "backend": backend,
+                            "score": round(float(statistics.median(scores)), 4),
+                            "time_sec": round(
+                                float(statistics.median(elapsed_values)), 3
+                            ),
+                            "rtf": round(float(statistics.median(rtf_values)), 4),
+                            "segments": segments_total,
+                            "probe_windows": len(scores),
+                        }
+                    )
+                else:
+                    probe_results.append(
+                        {
+                            "backend": backend,
+                            "score": 0.0,
+                            "time_sec": 0.0,
+                            "rtf": 0.0,
+                            "segments": 0,
+                            "probe_windows": 0,
+                            "error": last_error or "probe failed",
+                        }
+                    )
+
+            viable = [
+                item for item in probe_results if item.get("probe_windows", 0) > 0
+            ]
+            if not viable:
+                return None
+
+            best_quality = max(float(item.get("score", 0.0)) for item in viable)
+            near_best = [
+                item
+                for item in viable
+                if float(item.get("score", 0.0)) >= best_quality - margin
+            ]
+            candidate_index = {backend: idx for idx, backend in enumerate(candidates)}
+            selected = min(
+                near_best,
+                key=lambda item: (
+                    float(item.get("time_sec", 0.0)),
+                    candidate_index.get(str(item.get("backend")), 999),
+                ),
+            )
+            best_backend = max(
+                viable,
+                key=lambda item: float(item.get("score", 0.0)),
+            )
+            decision = (
+                "fast_within_margin"
+                if str(selected.get("backend")) != str(best_backend.get("backend"))
+                else "best_quality"
+            )
+            return {
+                "selected_backend": str(selected.get("backend")),
+                "candidate_scores": probe_results,
+                "probe_selection": {
+                    "windows": windows,
+                    "decision": decision,
+                    "best_quality_backend": str(best_backend.get("backend")),
+                    "fast_margin": margin,
+                },
+            }
+        finally:
+            for clip_path, _clip_duration, _window in probe_clips:
+                if os.path.exists(clip_path):
+                    try:
+                        os.remove(clip_path)
+                    except Exception:
+                        pass
 
     @staticmethod
     def _calc_covered_duration(segments: List[Dict[str, Any]]) -> float:
@@ -1762,14 +2256,22 @@ class SpeakerDiarizationService:
             min_turn_sec=assign_min_turn_sec,
         )
 
+        if not self._should_attempt_multi_speaker_split(text, aligned_pieces):
+            speaker = self._dominant_speaker_from_pieces(aligned_pieces)
+            return [{"start": start, "end": end, "text": text, "speaker_id": speaker}]
+
         sentence_pieces = self._assign_sentences_by_diarization(
             start,
             end,
             text,
             aligned_pieces,
         )
-        if sentence_pieces:
+        if sentence_pieces and self._is_reasonable_split(sentence_pieces, end - start):
             return sentence_pieces
+
+        if not self._should_attempt_word_split(text, aligned_pieces):
+            speaker = self._dominant_speaker_from_pieces(aligned_pieces)
+            return [{"start": start, "end": end, "text": text, "speaker_id": speaker}]
 
         words = text.split()
         if not words:
@@ -1831,6 +2333,107 @@ class SpeakerDiarizationService:
             if tail:
                 pieces[-1]["text"] = (pieces[-1]["text"] + " " + tail).strip()
         return pieces
+
+    @staticmethod
+    def _dominant_speaker_from_pieces(pieces: List[Dict[str, Any]]) -> int:
+        durations: Dict[int, float] = {}
+        for piece in pieces:
+            speaker_id = int(piece.get("speaker_id", 1))
+            durations[speaker_id] = durations.get(speaker_id, 0.0) + max(
+                0.0,
+                float(piece.get("end", 0.0)) - float(piece.get("start", 0.0)),
+            )
+        if not durations:
+            return 1
+        return max(durations.items(), key=lambda item: item[1])[0]
+
+    def _should_attempt_multi_speaker_split(
+        self,
+        text: str,
+        pieces: List[Dict[str, Any]],
+    ) -> bool:
+        if len(pieces) < 2:
+            return False
+
+        total_duration = sum(
+            max(0.0, float(piece["end"]) - float(piece["start"])) for piece in pieces
+        )
+        if total_duration <= 0.0:
+            return False
+
+        speaker_durations: Dict[int, float] = {}
+        for piece in pieces:
+            speaker_id = int(piece.get("speaker_id", 1))
+            duration = max(0.0, float(piece["end"]) - float(piece["start"]))
+            speaker_durations[speaker_id] = (
+                speaker_durations.get(speaker_id, 0.0) + duration
+            )
+
+        if len(speaker_durations) < 2:
+            return False
+
+        secondary_duration = total_duration - max(speaker_durations.values())
+        secondary_ratio = secondary_duration / max(total_duration, 1e-6)
+        if secondary_ratio < 0.15:
+            return False
+
+        if len(text.split()) < 6:
+            return False
+
+        return True
+
+    def _should_attempt_word_split(
+        self,
+        text: str,
+        pieces: List[Dict[str, Any]],
+    ) -> bool:
+        if len(pieces) != 2:
+            return False
+
+        durations = [
+            max(0.0, float(piece["end"]) - float(piece["start"])) for piece in pieces
+        ]
+        total_duration = sum(durations)
+        if total_duration <= 0.0:
+            return False
+
+        if min(durations) < 0.8:
+            return False
+
+        if (min(durations) / total_duration) < 0.25:
+            return False
+
+        if len(text.split()) < 8:
+            return False
+
+        return True
+
+    @staticmethod
+    def _is_reasonable_split(
+        pieces: List[Dict[str, Any]],
+        total_duration: float,
+    ) -> bool:
+        if len(pieces) < 2:
+            return False
+
+        if len(pieces) > 6:
+            return False
+
+        total_duration = max(0.0, float(total_duration))
+        if total_duration <= 0.0:
+            return False
+
+        durations = [
+            max(0.0, float(piece.get("end", 0.0)) - float(piece.get("start", 0.0)))
+            for piece in pieces
+        ]
+        if min(durations) < 0.3:
+            return False
+
+        if (min(durations) / total_duration) < 0.08:
+            return False
+
+        return len({int(piece.get("speaker_id", 1)) for piece in pieces}) > 1
 
     def _assign_sentences_by_diarization(
         self,

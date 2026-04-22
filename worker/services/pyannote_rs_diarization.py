@@ -42,7 +42,6 @@ class PyannoteRSDiarizationService:
                 config, "PYANNOTE_RS_CACHE_DIR", os.path.join(config.MODEL_PATH, "hf")
             )
         ).strip()
-
         self._resolved_binary = self._resolve_binary()
 
     def _resolve_binary(self) -> str:
