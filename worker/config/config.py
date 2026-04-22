@@ -158,6 +158,30 @@ class Config:
     # Выбор backend диаризации: senko | wespeaker | pyannote_rs | pyannote_audio | auto
     DIARIZATION_BACKEND = os.getenv("DIARIZATION_BACKEND", "senko").strip().lower()
 
+    # Профиль диаризации: accuracy_cpu | balanced_cpu | fast_cpu | auto
+    # Определяет порядок и стратегию выбора backend-а.
+    # auto — legacy-поведение (роутинг по arch/cuda как раньше).
+    DIARIZATION_PROFILE = os.getenv("DIARIZATION_PROFILE", "auto").strip().lower()
+
+    # Preprocessing профиль: minimal | telephony | experimental_denoise
+    # minimal — только ресэмплинг + mono + защита от клиппинга.
+    # telephony — + highpass 300Hz (для narrowband/телефонии).
+    # experimental_denoise — + denoise (только после замеров на своей выборке).
+    PREPROCESSING_PROFILE = (
+        os.getenv("PREPROCESSING_PROFILE", "minimal").strip().lower()
+    )
+
+    # Role labeling: none | generic | callcenter | medical
+    # none — не назначать роли (только speaker_id).
+    # generic — эвристический role labeling по статистике диалога.
+    # callcenter — channel/metadata-first + классификатор оператор/клиент.
+    # medical — классификатор врач/пациент.
+    ROLE_LABELING_MODE = os.getenv("ROLE_LABELING_MODE", "none").strip().lower()
+    # Минимальная уверенность для назначения роли (ниже → unknown)
+    ROLE_LABELING_MIN_CONFIDENCE = float(
+        os.getenv("ROLE_LABELING_MIN_CONFIDENCE", "0.6")
+    )
+
     # Auto router (score-based)
     DIARIZATION_AUTO_SCORE_TARGET = float(
         os.getenv("DIARIZATION_AUTO_SCORE_TARGET", "0.78")
@@ -195,18 +219,26 @@ class Config:
         "PYANNOTE_RS_CACHE_DIR", os.path.join(MODEL_PATH, "hf")
     ).strip()
 
-    # pyannote.audio backend
+    # pyannote.audio backend (v4+: community-1 по умолчанию, legacy 3.1 через env)
     PYANNOTE_AUDIO_MODEL_ID = os.getenv(
-        "PYANNOTE_AUDIO_MODEL_ID", "pyannote/speaker-diarization-3.1"
+        "PYANNOTE_AUDIO_MODEL_ID", "pyannote/speaker-diarization-community-1"
     ).strip()
     PYANNOTE_AUDIO_DEVICE = os.getenv("PYANNOTE_AUDIO_DEVICE", "auto").strip().lower()
     PYANNOTE_AUDIO_CACHE_DIR = os.getenv(
         "PYANNOTE_AUDIO_CACHE_DIR", os.path.join(MODEL_PATH, "hf")
     ).strip()
     PYANNOTE_AUDIO_ALLOW_CPU = str_to_bool(
-        os.getenv("PYANNOTE_AUDIO_ALLOW_CPU", "False")
+        os.getenv("PYANNOTE_AUDIO_ALLOW_CPU", "True")
     )
     PYANNOTE_HF_TOKEN = os.getenv("PYANNOTE_HF_TOKEN", "").strip()
+    # Локальный путь к скачанной модели (offline-first). Пусто = загрузка из HF Hub.
+    PYANNOTE_AUDIO_LOCAL_MODEL_PATH = os.getenv(
+        "PYANNOTE_AUDIO_LOCAL_MODEL_PATH", ""
+    ).strip()
+    # Использовать exclusive_speaker_diarization из community-1 для ASR reconciliation
+    PYANNOTE_AUDIO_USE_EXCLUSIVE = str_to_bool(
+        os.getenv("PYANNOTE_AUDIO_USE_EXCLUSIVE", "True")
+    )
 
     # WeSpeaker: предобученная модель (english=ResNet221_LM, chinese=ResNet34_LM, campplus, eres2net)
     WESPEAKER_MODEL = os.getenv("WESPEAKER_MODEL", "english").strip()

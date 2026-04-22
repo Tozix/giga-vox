@@ -31,7 +31,10 @@ def _find_wespeaker_package_path() -> list:
 
 
 def _prepare_wav_16k(
-    audio_path: str, out_path: str, normalize_peak: bool = False
+    audio_path: str,
+    out_path: str,
+    normalize_peak: bool = False,
+    preprocessing_profile: str = "minimal",
 ) -> None:
     import torchaudio
     import torchaudio.functional as F
@@ -42,10 +45,11 @@ def _prepare_wav_16k(
         waveform = waveform.mean(dim=0, keepdim=True)
     if sr != 16000:
         waveform = F.resample(waveform, sr, 16000)
-    try:
-        waveform = F.highpass_biquad(waveform, 16000, 300.0)
-    except Exception:
-        pass
+    if preprocessing_profile == "telephony":
+        try:
+            waveform = F.highpass_biquad(waveform, 16000, 300.0)
+        except Exception:
+            pass
     y = waveform.squeeze(0).numpy()
     if normalize_peak and y.size:
         peak = np.abs(y).max()
@@ -232,6 +236,7 @@ class WeSpeakerDiarizationService:
         max_speakers: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         normalize_peak = getattr(self.config, "DIARIZATION_NORMALIZE_PEAK", False)
+        preprocessing_profile = getattr(self.config, "PREPROCESSING_PROFILE", "minimal")
 
         already_prepared = _is_already_16k_mono_wav_fast(audio_path)
         tmp_path: Optional[str] = None
@@ -242,7 +247,12 @@ class WeSpeakerDiarizationService:
                 self.logger.info("WeSpeaker: fast-path — WAV уже 16kHz mono 16-bit")
             else:
                 tmp_path = tempfile.mktemp(suffix=".wav")
-                _prepare_wav_16k(audio_path, tmp_path, normalize_peak)
+                _prepare_wav_16k(
+                    audio_path,
+                    tmp_path,
+                    normalize_peak,
+                    preprocessing_profile=preprocessing_profile,
+                )
                 self.logger.info("WeSpeaker: WAV подготовлен (16kHz mono)")
 
             vad_segments = self._perform_vad(tmp_path)

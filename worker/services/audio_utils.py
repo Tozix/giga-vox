@@ -118,6 +118,7 @@ async def prepare_common_wav(
     audio_path: str,
     normalize_peak: bool = False,
     use_librosa: bool = False,
+    preprocessing_profile: str = "minimal",
 ) -> Tuple[str, float, bool]:
     """
     Подготавливает единый WAV (16kHz mono 16-bit) для диаризации и ASR.
@@ -149,7 +150,12 @@ async def prepare_common_wav(
         if use_librosa:
             from services.speaker_diarization import _prepare_wav_mono_librosa
 
-            _prepare_wav_mono_librosa(audio_path, tmp_path, normalize_peak)
+            _prepare_wav_mono_librosa(
+                audio_path,
+                tmp_path,
+                normalize_peak,
+                preprocessing_profile=preprocessing_profile,
+            )
         else:
             from services.speaker_diarization import _prepare_wav_mono_pydub
 
@@ -166,6 +172,6 @@ async def prepare_common_wav(
     logger.info(
         f"AudioUtils: подготовлен общий WAV ({tmp_path[-20:]}), "
         f"duration={duration:.2f}s, librosa={use_librosa}, "
-        f"normalize_peak={normalize_peak}"
+        f"normalize_peak={normalize_peak}, profile={preprocessing_profile}"
     )
     return tmp_path, duration, True

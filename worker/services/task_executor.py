@@ -34,6 +34,7 @@ from services.speaker_diarization import (
     SpeakerDiarizationService,
 )
 from services.audio_utils import prepare_common_wav
+from services.speaker_role_labeler import SpeakerRoleLabeler
 from pydub import AudioSegment
 
 config = Config()
@@ -597,6 +598,7 @@ async def execute_transcription(
         diarization_segments: List[Dict[str, Any]] = []
         raw_diarization_segments: List[Dict[str, Any]] = []
         normalized_diarization_segments: List[Dict[str, Any]] = []
+        exclusive_segments: List[Dict[str, Any]] = []
         assigned_segments: List[Dict[str, Any]] = []
         diarization_fallback_reason: Optional[str] = None
         diarization_debug: Dict[str, Any] = {}
@@ -614,6 +616,7 @@ async def execute_transcription(
             tick("prepare_wav")
             use_librosa = getattr(config, "DIARIZATION_RESAMPLE", False)
             normalize_peak = getattr(config, "DIARIZATION_NORMALIZE_PEAK", False)
+            preprocessing_profile = getattr(config, "PREPROCESSING_PROFILE", "minimal")
 
             (
                 common_wav_path,
@@ -623,6 +626,7 @@ async def execute_transcription(
                 local_file_path,
                 normalize_peak=normalize_peak,
                 use_librosa=use_librosa,
+                preprocessing_profile=preprocessing_profile,
             )
             wav_prepare_time = tock("prepare_wav")
             logger.info(f"Stage 'prepare_wav': {wav_prepare_time:.2f}s")
@@ -655,6 +659,13 @@ async def execute_transcription(
                 )
                 raw_diarization_segments = list(diarization_segments)
                 diarization_debug = diarizer.get_last_diarization_debug()
+
+                exclusive_segments = diarizer.get_last_exclusive_segments()
+                if exclusive_segments:
+                    logger.info(
+                        "Exclusive diarization доступна: %d сегментов (используется для ASR reconciliation)",
+                        len(exclusive_segments),
+                    )
                 if progress_callback:
                     await progress_callback(
                         35.0, "transcribing", duration_seconds=duration_seconds
@@ -738,9 +749,14 @@ async def execute_transcription(
                         raw_text = result.get("raw_text", "")
                         normalized_text = result.get("transcriptText", "")
                         asr_segments = result.get("segments", [])
+                        assignment_diarization = (
+                            exclusive_segments
+                            or normalized_diarization_segments
+                            or raw_diarization_segments
+                        )
                         assigned_segments = diarizer.assign_speakers_to_asr_segments(
                             asr_segments,
-                            normalized_diarization_segments or raw_diarization_segments,
+                            assignment_diarization,
                             split_boundaries=True,
                         )
                         output_variants = diarizer.build_output_variants(
@@ -855,9 +871,14 @@ async def execute_transcription(
                         raw_text = result.get("raw_text", "")
                         normalized_text = result.get("transcriptText", "")
                         asr_segments = result.get("segments", [])
+                        assignment_diarization = (
+                            exclusive_segments
+                            or normalized_diarization_segments
+                            or raw_diarization_segments
+                        )
                         assigned_segments = diarizer.assign_speakers_to_asr_segments(
                             asr_segments,
-                            normalized_diarization_segments or raw_diarization_segments,
+                            assignment_diarization,
                             split_boundaries=True,
                         )
                         output_variants = diarizer.build_output_variants(
@@ -955,6 +976,12 @@ async def execute_transcription(
         configured_backend = getattr(config, "DIARIZATION_BACKEND", "senko")
         selected_backend = diarization_debug.get("selected_backend")
         candidate_scores = diarization_debug.get("candidate_scores", [])
+        diarization_profile = getattr(config, "DIARIZATION_PROFILE", "auto")
+        preprocessing_profile = getattr(config, "PREPROCESSING_PROFILE", "minimal")
+        role_labeling_mode = getattr(config, "ROLE_LABELING_MODE", "none")
+
+        role_labeler = SpeakerRoleLabeler(config)
+        role_results = role_labeler.label_roles(assigned_segments, diarization_debug)
         extended_result = {
             "raw_text": raw_text,
             "normalized_text": normalized_text,
@@ -983,6 +1010,18 @@ async def execute_transcription(
                 "audio_profile": diarization_debug.get("audio_profile", {}),
                 "runtime_profile": diarization_debug.get("runtime_profile", {}),
                 "fallback_reason": diarization_fallback_reason,
+                "profile": diarization_profile if diarization_enabled else None,
+                "preprocessing_profile": preprocessing_profile,
+                "exclusive_diarization_used": bool(exclusive_segments)
+                if diarization_enabled
+                else False,
+                "exclusive_segments_count": len(exclusive_segments)
+                if diarization_enabled and exclusive_segments
+                else 0,
+            },
+            "role_labeling": {
+                "mode": role_labeling_mode,
+                "roles": role_results,
             },
         }
 

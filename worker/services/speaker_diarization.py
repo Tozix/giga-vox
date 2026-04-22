@@ -54,7 +54,10 @@ def _prepare_wav_mono_pydub(
 
 
 def _prepare_wav_mono_librosa(
-    audio_path: str, out_path: str, normalize_peak: bool = False
+    audio_path: str,
+    out_path: str,
+    normalize_peak: bool = False,
+    preprocessing_profile: str = "minimal",
 ) -> None:
     """Конвертация в 16 kHz mono 16-bit WAV через torchaudio (качественный ресэмплинг).
     Название сохранено для совместимости."""
@@ -71,17 +74,13 @@ def _prepare_wav_mono_librosa(
         waveform = waveform.mean(dim=0, keepdim=True)
 
     if sr != 16000:
-        # Качественный ресэмплинг
         waveform = F.resample(waveform, sr, 16000)
 
-    # Телефония 8kHz часто имеет сильный фоновый низкочастотный шум и DC-смещение.
-    # Фильтрация 300Hz - 3400Hz (типичная полоса пропускания телефона) помогает ECAPA-TDNN
-    # лучше различать голоса, убирая неинформативный шум, который доминирует в эмбеддингах.
-    try:
-        waveform = F.highpass_biquad(waveform, 16000, 300.0)
-        # waveform = F.lowpass_biquad(waveform, 16000, 3400.0) - не всегда полезно, лучше только highpass
-    except Exception:
-        pass
+    if preprocessing_profile == "telephony":
+        try:
+            waveform = F.highpass_biquad(waveform, 16000, 300.0)
+        except Exception:
+            pass
 
     y = waveform.squeeze(0).numpy()
     if normalize_peak and y.size:
@@ -102,9 +101,32 @@ class SpeakerDiarizationService:
         "wespeaker": "wespeaker",
         "pyannote-rs": "pyannote_rs",
         "pyannote_rs": "pyannote_rs",
+        "pyannote-rs-fast": "pyannote_rs",
+        "pyannote_rs_fast": "pyannote_rs",
+        "onnx_diarization": "pyannote_rs",
         "pyannote.audio": "pyannote_audio",
         "pyannote_audio": "pyannote_audio",
+        "community-1": "pyannote_audio",
+        "community_1": "pyannote_audio",
         "auto": "auto",
+    }
+
+    PROFILES = {
+        "accuracy_cpu": {
+            "x86_64": ["pyannote_audio", "senko", "wespeaker", "pyannote_rs"],
+            "arm64": ["pyannote_audio", "senko", "wespeaker", "pyannote_rs"],
+            "gpu": ["pyannote_audio", "senko", "wespeaker", "pyannote_rs"],
+        },
+        "balanced_cpu": {
+            "x86_64": ["senko", "pyannote_audio", "wespeaker", "pyannote_rs"],
+            "arm64": ["senko", "wespeaker", "pyannote_rs"],
+            "gpu": ["senko", "pyannote_audio", "wespeaker", "pyannote_rs"],
+        },
+        "fast_cpu": {
+            "x86_64": ["pyannote_rs", "senko", "wespeaker"],
+            "arm64": ["senko", "pyannote_rs", "wespeaker"],
+            "gpu": ["pyannote_rs", "senko", "pyannote_audio", "wespeaker"],
+        },
     }
 
     def __init__(self, config: Config):
@@ -354,6 +376,16 @@ class SpeakerDiarizationService:
     def get_last_diarization_debug(self) -> Dict[str, Any]:
         with self._last_debug_lock:
             return dict(self._last_diarization_debug)
+
+    def get_last_exclusive_segments(self) -> List[Dict[str, Any]]:
+        if self.pyannote_audio_service is not None and hasattr(
+            self.pyannote_audio_service, "get_exclusive_segments"
+        ):
+            with self._last_debug_lock:
+                selected = self._last_diarization_debug.get("selected_backend")
+            if selected == "pyannote_audio":
+                return self.pyannote_audio_service.get_exclusive_segments()
+        return []
 
     def _diarize_auto(
         self,
@@ -710,7 +742,7 @@ class SpeakerDiarizationService:
             getattr(
                 self.config,
                 "PYANNOTE_AUDIO_MODEL_ID",
-                "pyannote/speaker-diarization-3.1",
+                "pyannote/speaker-diarization-community-1",
             )
         )
         hf_token = (
@@ -732,6 +764,7 @@ class SpeakerDiarizationService:
                 "available": pyannote_rs_ok,
                 "reason": "" if pyannote_rs_ok else "не найден бинарь pyannote-rs",
                 "binary": pyannote_rs_resolved or pyannote_rs_binary,
+                "description": "ONNX: segmentation-3.0 + wespeaker CAM++ (fast fallback)",
             },
             "pyannote_audio": {
                 "available": pyannote_audio_installed,
@@ -770,6 +803,20 @@ class SpeakerDiarizationService:
         audio_profile: Dict[str, Any],
         runtime_profile: Dict[str, Any],
     ) -> List[str]:
+        profile_name = (
+            str(getattr(self.config, "DIARIZATION_PROFILE", "auto")).strip().lower()
+        )
+
+        if profile_name in self.PROFILES:
+            arch = runtime_profile.get("arch", "x86_64")
+            has_cuda = runtime_profile.get("has_cuda", False)
+            profile_arch = "gpu" if has_cuda else arch
+            profile_order = self.PROFILES[profile_name].get(
+                profile_arch, self.PROFILES[profile_name].get("x86_64", [])
+            )
+            if profile_order:
+                return list(profile_order)
+
         default_cpu = "senko,pyannote_rs,wespeaker"
         default_gpu = "senko,pyannote_audio,pyannote_rs,wespeaker"
         default_arm = "senko,wespeaker,pyannote_rs"
@@ -1423,8 +1470,16 @@ class SpeakerDiarizationService:
                 )
             else:
                 tmp_path = tempfile.mktemp(suffix=".wav")
+                preprocessing_profile = str(
+                    getattr(self.config, "PREPROCESSING_PROFILE", "minimal")
+                )
                 if use_librosa:
-                    _prepare_wav_mono_librosa(audio_path, tmp_path, normalize_peak)
+                    _prepare_wav_mono_librosa(
+                        audio_path,
+                        tmp_path,
+                        normalize_peak,
+                        preprocessing_profile=preprocessing_profile,
+                    )
                     self.logger.info(
                         "Diarization: WAV подготовлен через librosa (resample soxr_hq)"
                     )
@@ -2374,7 +2429,9 @@ class SpeakerDiarizationService:
 
         secondary_duration = total_duration - max(speaker_durations.values())
         secondary_ratio = secondary_duration / max(total_duration, 1e-6)
-        if secondary_ratio < 0.15:
+        # Для телефонии короткие ответы клиента часто длятся ~1.2-1.6с и
+        # не дотягивают до 15% длинного ASR-куска, хотя это реальная смена спикера.
+        if secondary_ratio < 0.15 and secondary_duration < 1.2:
             return False
 
         if len(text.split()) < 6:
@@ -2940,7 +2997,8 @@ class SpeakerDiarizationService:
 
         self.pyannote_rs_service = PyannoteRSDiarizationService(self.config)
         self.logger.info(
-            "Инициализирован pyannote-rs backend (binary=%s)",
+            "Инициализирован pyannote-rs (ONNX fast) backend (binary=%s, "
+            "фактический pipeline: segmentation-3.0.onnx + wespeaker CAM++)",
             getattr(self.config, "PYANNOTE_RS_BINARY", "pyannote-rs"),
         )
 
@@ -2949,13 +3007,14 @@ class SpeakerDiarizationService:
 
         self.pyannote_audio_service = PyannoteAudioDiarizationService(self.config)
         self.logger.info(
-            "Инициализирован pyannote.audio backend (model=%s, device=%s)",
+            "Инициализирован pyannote.audio backend (model=%s, device=%s, exclusive=%s)",
             getattr(
                 self.config,
                 "PYANNOTE_AUDIO_MODEL_ID",
-                "pyannote/speaker-diarization-3.1",
+                "pyannote/speaker-diarization-community-1",
             ),
             getattr(self.config, "PYANNOTE_AUDIO_DEVICE", "auto"),
+            getattr(self.config, "PYANNOTE_AUDIO_USE_EXCLUSIVE", True),
         )
 
     def _init_wespeaker(self) -> None:
