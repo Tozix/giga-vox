@@ -130,6 +130,10 @@ class Config:
     DIARIZATION_WORKER_MIN_TURN_MS = int(
         os.getenv("DIARIZATION_WORKER_MIN_TURN_MS", "250")
     )
+    # Assignment: минимальная длительность turn-а (сек) при split ASR по speaker boundaries.
+    DIARIZATION_ASSIGN_MIN_TURN_SEC = float(
+        os.getenv("DIARIZATION_ASSIGN_MIN_TURN_SEC", "0.45")
+    )
     # Refinement: уточнение границ спикеров через sliding window embeddings.
     DIARIZATION_REFINE_ENABLED = str_to_bool(
         os.getenv("DIARIZATION_REFINE_ENABLED", "true")
@@ -151,8 +155,45 @@ class Config:
         os.getenv("DIARIZATION_REFINE_MIN_SUBSEG_SEC", "0.4")
     )
 
-    # Выбор backend диаризации: senko (CAMPPlus) или wespeaker (ResNet221_LM)
+    # Выбор backend диаризации: senko | wespeaker | pyannote_rs | pyannote_audio | auto
     DIARIZATION_BACKEND = os.getenv("DIARIZATION_BACKEND", "senko").strip().lower()
+
+    # Auto router (score-based)
+    DIARIZATION_AUTO_SCORE_TARGET = float(
+        os.getenv("DIARIZATION_AUTO_SCORE_TARGET", "0.78")
+    )
+    DIARIZATION_AUTO_ORDER_CPU = os.getenv(
+        "DIARIZATION_AUTO_ORDER_CPU", "senko,pyannote_rs,wespeaker"
+    )
+    DIARIZATION_AUTO_ORDER_GPU = os.getenv(
+        "DIARIZATION_AUTO_ORDER_GPU", "senko,pyannote_audio,pyannote_rs,wespeaker"
+    )
+    DIARIZATION_AUTO_ORDER_ARM64 = os.getenv(
+        "DIARIZATION_AUTO_ORDER_ARM64", "senko,wespeaker,pyannote_rs"
+    )
+
+    # pyannote-rs backend
+    PYANNOTE_RS_BINARY = os.getenv("PYANNOTE_RS_BINARY", "pyannote-rs").strip()
+    PYANNOTE_RS_TIMEOUT_SEC = int(os.getenv("PYANNOTE_RS_TIMEOUT_SEC", "180"))
+    PYANNOTE_RS_MODEL_ID = os.getenv(
+        "PYANNOTE_RS_MODEL_ID", "pyannote/speaker-diarization-community-1"
+    ).strip()
+    PYANNOTE_RS_CACHE_DIR = os.getenv(
+        "PYANNOTE_RS_CACHE_DIR", os.path.join(MODEL_PATH, "hf")
+    ).strip()
+
+    # pyannote.audio backend
+    PYANNOTE_AUDIO_MODEL_ID = os.getenv(
+        "PYANNOTE_AUDIO_MODEL_ID", "pyannote/speaker-diarization-3.1"
+    ).strip()
+    PYANNOTE_AUDIO_DEVICE = os.getenv("PYANNOTE_AUDIO_DEVICE", "auto").strip().lower()
+    PYANNOTE_AUDIO_CACHE_DIR = os.getenv(
+        "PYANNOTE_AUDIO_CACHE_DIR", os.path.join(MODEL_PATH, "hf")
+    ).strip()
+    PYANNOTE_AUDIO_ALLOW_CPU = str_to_bool(
+        os.getenv("PYANNOTE_AUDIO_ALLOW_CPU", "False")
+    )
+    PYANNOTE_HF_TOKEN = os.getenv("PYANNOTE_HF_TOKEN", "").strip()
 
     # WeSpeaker: предобученная модель (english=ResNet221_LM, chinese=ResNet34_LM, campplus, eres2net)
     WESPEAKER_MODEL = os.getenv("WESPEAKER_MODEL", "english").strip()

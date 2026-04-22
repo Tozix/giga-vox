@@ -1,7 +1,13 @@
 from __future__ import annotations
 
+import importlib.util
+import math
 import os
 import platform
+import re
+import shutil
+import statistics
+import time
 import sys
 import tempfile
 import threading
@@ -20,6 +26,13 @@ from services.audio_utils import _is_already_16k_mono_wav_fast
 def _load_audio_pydub(audio_path: str) -> AudioSegment:
     """Загрузка через pydub (как сейчас)."""
     return AudioSegment.from_file(audio_path)
+
+
+def _module_is_available(module_name: str) -> bool:
+    try:
+        return importlib.util.find_spec(module_name) is not None
+    except ValueError:
+        return module_name in sys.modules
 
 
 def _prepare_wav_mono_pydub(
@@ -84,6 +97,16 @@ def _prepare_wav_mono_librosa(
 
 
 class SpeakerDiarizationService:
+    _BACKEND_ALIASES = {
+        "senko": "senko",
+        "wespeaker": "wespeaker",
+        "pyannote-rs": "pyannote_rs",
+        "pyannote_rs": "pyannote_rs",
+        "pyannote.audio": "pyannote_audio",
+        "pyannote_audio": "pyannote_audio",
+        "auto": "auto",
+    }
+
     def __init__(self, config: Config):
         self.config = config
         self.logger = NestLogger(
@@ -92,9 +115,16 @@ class SpeakerDiarizationService:
             context="Diarization",
         )
         self.max_speakers = int(getattr(config, "DIARIZATION_MAX_SPEAKERS", 6))
-        self.backend = getattr(config, "DIARIZATION_BACKEND", "senko").strip().lower()
+        requested_backend = getattr(config, "DIARIZATION_BACKEND", "senko")
+        self.backend = self._normalize_backend_name(str(requested_backend))
         self.senko_diarizer = None
         self.wespeaker_service = None
+        self.pyannote_rs_service = None
+        self.pyannote_audio_service = None
+        self._backend_init_lock = threading.Lock()
+        self._last_debug_lock = threading.Lock()
+        self._last_diarization_debug: Dict[str, Any] = {}
+        self._last_backend_hints: Dict[str, Any] = {}
         self._init_backend()
 
     def diarize(
@@ -104,19 +134,714 @@ class SpeakerDiarizationService:
         num_speakers: Optional[int] = None,
         max_speakers: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
-        if self.backend == "wespeaker":
+        if self.backend == "auto":
+            return self._diarize_auto(
+                audio_path=audio_path,
+                speaker_mode=speaker_mode,
+                num_speakers=num_speakers,
+                max_speakers=max_speakers,
+            )
+        segments = self._diarize_via_backend(
+            backend=self.backend,
+            audio_path=audio_path,
+            speaker_mode=speaker_mode,
+            num_speakers=num_speakers,
+            max_speakers=max_speakers,
+        )
+        metrics = self._collect_diarization_metrics(
+            segments=segments,
+            speaker_mode=speaker_mode,
+            num_speakers=num_speakers,
+            max_speakers=max_speakers,
+            audio_profile=None,
+        )
+        self._set_last_diarization_debug(
+            {
+                "backend": self.backend,
+                "selected_backend": self.backend,
+                "candidate_scores": [
+                    {
+                        "backend": self.backend,
+                        "score": metrics["score"],
+                        "metrics": metrics,
+                        "segments": len(segments),
+                    }
+                ],
+                "backend_hints": dict(self._last_backend_hints),
+                "runtime_profile": self._build_runtime_profile(),
+                "audio_profile": {},
+            }
+        )
+        return segments
+
+    def get_last_diarization_debug(self) -> Dict[str, Any]:
+        with self._last_debug_lock:
+            return dict(self._last_diarization_debug)
+
+    def _diarize_auto(
+        self,
+        audio_path: str,
+        speaker_mode: str = "fixed_2",
+        num_speakers: Optional[int] = None,
+        max_speakers: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        audio_profile = self._build_audio_profile(audio_path)
+        runtime_profile = self._build_runtime_profile()
+        candidates = self._rank_auto_candidates(audio_profile, runtime_profile)
+        score_target = float(
+            getattr(self.config, "DIARIZATION_AUTO_SCORE_TARGET", 0.78)
+        )
+
+        best_segments: List[Dict[str, Any]] = []
+        best_score = -1.0
+        selected_backend: Optional[str] = None
+        candidate_scores: List[Dict[str, Any]] = []
+
+        for backend in candidates:
+            availability = runtime_profile.get("availability", {}).get(
+                backend, {"available": True, "reason": ""}
+            )
+            if not availability.get("available", True):
+                candidate_scores.append(
+                    {
+                        "backend": backend,
+                        "score": 0.0,
+                        "metrics": {},
+                        "segments": 0,
+                        "time_sec": 0.0,
+                        "skipped": True,
+                        "reason": availability.get("reason", "недоступен"),
+                    }
+                )
+                continue
+
+            t0 = time.perf_counter()
+            try:
+                segments = self._diarize_via_backend(
+                    backend=backend,
+                    audio_path=audio_path,
+                    speaker_mode=speaker_mode,
+                    num_speakers=num_speakers,
+                    max_speakers=max_speakers,
+                    skip_refinement=backend != "senko",
+                )
+            except Exception as exc:
+                elapsed = time.perf_counter() - t0
+                candidate_scores.append(
+                    {
+                        "backend": backend,
+                        "score": 0.0,
+                        "metrics": {},
+                        "segments": 0,
+                        "time_sec": round(elapsed, 3),
+                        "error": str(exc),
+                    }
+                )
+                self.logger.warn("Auto: backend=%s failed: %s", backend, exc)
+                continue
+
+            elapsed = time.perf_counter() - t0
+            metrics = self._collect_diarization_metrics(
+                segments=segments,
+                speaker_mode=speaker_mode,
+                num_speakers=num_speakers,
+                max_speakers=max_speakers,
+                audio_profile=audio_profile,
+            )
+            score = float(metrics.get("score", 0.0))
+
+            candidate_scores.append(
+                {
+                    "backend": backend,
+                    "score": round(score, 4),
+                    "metrics": metrics,
+                    "segments": len(segments),
+                    "time_sec": round(elapsed, 3),
+                }
+            )
+            self.logger.info(
+                "Auto: backend=%s score=%.3f segments=%d speakers=%d time=%.2fs",
+                backend,
+                score,
+                len(segments),
+                int(metrics.get("n_speakers", 0)),
+                elapsed,
+            )
+
+            if segments and score > best_score:
+                best_score = score
+                best_segments = segments
+                selected_backend = backend
+
+            if segments and score >= score_target:
+                self.logger.info(
+                    "Auto: ранняя остановка на backend=%s (score=%.3f >= %.2f)",
+                    backend,
+                    score,
+                    score_target,
+                )
+                break
+
+        self._set_last_diarization_debug(
+            {
+                "backend": "auto",
+                "selected_backend": selected_backend,
+                "candidate_scores": candidate_scores,
+                "audio_profile": audio_profile,
+                "runtime_profile": runtime_profile,
+            }
+        )
+
+        if best_segments:
+            self.logger.info(
+                "Auto: выбран backend=%s (score=%.3f)",
+                selected_backend,
+                max(best_score, 0.0),
+            )
+            return best_segments
+
+        self.logger.warn("Auto: все backend-кандидаты вернули пустой результат")
+        return []
+
+    def _check_diarization_quality(
+        self,
+        segments: List[Dict[str, Any]],
+        speaker_mode: str,
+        num_speakers: Optional[int],
+        max_speakers: Optional[int],
+    ) -> bool:
+        metrics = self._collect_diarization_metrics(
+            segments=segments,
+            speaker_mode=speaker_mode,
+            num_speakers=num_speakers,
+            max_speakers=max_speakers,
+            audio_profile=None,
+        )
+        return float(metrics.get("score", 0.0)) >= float(
+            getattr(self.config, "DIARIZATION_AUTO_SCORE_TARGET", 0.78)
+        )
+
+    @classmethod
+    def _normalize_backend_name(cls, backend: str) -> str:
+        key = backend.strip().lower()
+        return cls._BACKEND_ALIASES.get(key, "senko")
+
+    def _set_last_diarization_debug(self, payload: Dict[str, Any]) -> None:
+        with self._last_debug_lock:
+            self._last_diarization_debug = dict(payload)
+
+    def _set_backend_hints(self, payload: Optional[Dict[str, Any]] = None) -> None:
+        self._last_backend_hints = dict(payload or {})
+
+    @staticmethod
+    def _parse_backend_order(value: str) -> List[str]:
+        parsed: List[str] = []
+        for raw in value.split(","):
+            candidate = SpeakerDiarizationService._BACKEND_ALIASES.get(
+                raw.strip().lower(), ""
+            )
+            if candidate and candidate != "auto" and candidate not in parsed:
+                parsed.append(candidate)
+        return parsed
+
+    def _build_audio_profile(self, audio_path: str) -> Dict[str, Any]:
+        profile: Dict[str, Any] = {
+            "duration_sec": 0.0,
+            "channels": 1,
+            "sample_rate": 16000,
+            "telephony_like": False,
+            "speech_ratio": None,
+            "short_speech_ratio": None,
+            "speech_fragments_per_min": None,
+        }
+        try:
+            audio = _load_audio_pydub(audio_path)
+            duration_sec = max(0.001, len(audio) / 1000.0)
+            profile["duration_sec"] = round(duration_sec, 3)
+            profile["channels"] = int(audio.channels)
+            profile["sample_rate"] = int(audio.frame_rate)
+            profile["telephony_like"] = bool(audio.frame_rate <= 16000)
+        except Exception as exc:
+            self.logger.warn("Audio profile: не удалось прочитать файл: %s", exc)
+            return profile
+
+        wav_path = audio_path
+        tmp_path: Optional[str] = None
+        try:
+            if not _is_already_16k_mono_wav_fast(audio_path):
+                tmp_path = tempfile.mktemp(suffix=".wav")
+                _prepare_wav_mono_pydub(audio_path, tmp_path, normalize_peak=False)
+                wav_path = tmp_path
+
+            from silero_vad import get_speech_timestamps, load_silero_vad, read_audio
+
+            vad_model = load_silero_vad(onnx=True)
+            wav = read_audio(wav_path)
+            speech_timestamps = get_speech_timestamps(
+                wav,
+                vad_model,
+                threshold=float(
+                    getattr(self.config, "DIARIZATION_VAD_THRESHOLD", 0.52)
+                ),
+                min_speech_duration_ms=int(
+                    getattr(self.config, "DIARIZATION_VAD_MIN_SPEECH_MS", 250)
+                ),
+                min_silence_duration_ms=int(
+                    getattr(self.config, "DIARIZATION_VAD_MIN_SILENCE_MS", 120)
+                ),
+                return_seconds=True,
+            )
+            if speech_timestamps:
+                total_speech = sum(
+                    max(0.0, float(seg["end"]) - float(seg["start"]))
+                    for seg in speech_timestamps
+                )
+                short_count = sum(
+                    1
+                    for seg in speech_timestamps
+                    if (float(seg["end"]) - float(seg["start"])) < 1.2
+                )
+                duration_sec = float(profile["duration_sec"])
+                profile["speech_ratio"] = round(
+                    min(1.0, total_speech / max(duration_sec, 1e-6)),
+                    4,
+                )
+                profile["short_speech_ratio"] = round(
+                    short_count / max(len(speech_timestamps), 1),
+                    4,
+                )
+                profile["speech_fragments_per_min"] = round(
+                    len(speech_timestamps) / max(duration_sec / 60.0, 1e-6),
+                    3,
+                )
+        except Exception as exc:
+            self.logger.info("Audio profile: VAD-метрики недоступны: %s", exc)
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except Exception:
+                    pass
+
+        return profile
+
+    def _build_runtime_profile(self) -> Dict[str, Any]:
+        arch_raw = platform.machine().lower()
+        if "aarch64" in arch_raw or "arm64" in arch_raw:
+            arch = "arm64"
+        elif "x86_64" in arch_raw or "amd64" in arch_raw:
+            arch = "x86_64"
+        else:
+            arch = arch_raw
+
+        has_cuda = bool(torch.cuda.is_available())
+        pyannote_rs_binary = str(
+            getattr(self.config, "PYANNOTE_RS_BINARY", "pyannote-rs")
+        )
+        pyannote_rs_resolved = (
+            pyannote_rs_binary
+            if os.path.isabs(pyannote_rs_binary)
+            else shutil.which(pyannote_rs_binary)
+        )
+        pyannote_rs_ok = bool(
+            pyannote_rs_resolved
+            and os.path.exists(pyannote_rs_resolved)
+            and os.access(pyannote_rs_resolved, os.X_OK)
+        )
+
+        pyannote_audio_installed = _module_is_available("pyannote.audio")
+        wespeaker_available = _module_is_available("wespeaker")
+        pyannote_audio_device = (
+            str(getattr(self.config, "PYANNOTE_AUDIO_DEVICE", "auto")).strip().lower()
+        )
+        if pyannote_audio_device == "auto":
+            pyannote_audio_device = "cuda" if has_cuda else "cpu"
+
+        pyannote_audio_allow_cpu = bool(
+            getattr(self.config, "PYANNOTE_AUDIO_ALLOW_CPU", False)
+        )
+        pyannote_audio_model_id = str(
+            getattr(
+                self.config,
+                "PYANNOTE_AUDIO_MODEL_ID",
+                "pyannote/speaker-diarization-3.1",
+            )
+        )
+        hf_token = (
+            str(getattr(self.config, "PYANNOTE_HF_TOKEN", "")).strip()
+            or os.getenv("HF_TOKEN", "").strip()
+            or os.getenv("HUGGINGFACE_HUB_TOKEN", "").strip()
+        )
+        pyannote_audio_token_required = pyannote_audio_model_id.startswith("pyannote/")
+
+        availability = {
+            "senko": {"available": True, "reason": ""},
+            "wespeaker": {
+                "available": wespeaker_available,
+                "reason": ""
+                if wespeaker_available
+                else "пакет wespeaker не установлен",
+            },
+            "pyannote_rs": {
+                "available": pyannote_rs_ok,
+                "reason": "" if pyannote_rs_ok else "не найден бинарь pyannote-rs",
+                "binary": pyannote_rs_resolved or pyannote_rs_binary,
+            },
+            "pyannote_audio": {
+                "available": pyannote_audio_installed,
+                "reason": ""
+                if pyannote_audio_installed
+                else "пакет pyannote.audio не установлен",
+                "device": pyannote_audio_device,
+            },
+        }
+
+        if availability["pyannote_audio"]["available"] and (
+            pyannote_audio_device == "cpu" and not pyannote_audio_allow_cpu
+        ):
+            availability["pyannote_audio"]["available"] = False
+            availability["pyannote_audio"]["reason"] = (
+                "использование pyannote.audio на CPU запрещено в конфиге"
+            )
+
+        if availability["pyannote_audio"]["available"] and (
+            pyannote_audio_token_required and not hf_token
+        ):
+            availability["pyannote_audio"]["available"] = False
+            availability["pyannote_audio"]["reason"] = "требуется HuggingFace токен"
+
+        return {
+            "arch": arch,
+            "has_cuda": has_cuda,
+            "pyannote_audio_device": pyannote_audio_device,
+            "pyannote_audio_allow_cpu": pyannote_audio_allow_cpu,
+            "pyannote_rs_binary": pyannote_rs_resolved or pyannote_rs_binary,
+            "availability": availability,
+        }
+
+    def _rank_auto_candidates(
+        self,
+        audio_profile: Dict[str, Any],
+        runtime_profile: Dict[str, Any],
+    ) -> List[str]:
+        default_cpu = "senko,pyannote_rs,wespeaker"
+        default_gpu = "senko,pyannote_audio,pyannote_rs,wespeaker"
+        default_arm = "senko,wespeaker,pyannote_rs"
+
+        arch = runtime_profile.get("arch", "x86_64")
+        if runtime_profile.get("has_cuda"):
+            env_order = str(
+                getattr(self.config, "DIARIZATION_AUTO_ORDER_GPU", default_gpu)
+            )
+        elif arch == "arm64":
+            env_order = str(
+                getattr(self.config, "DIARIZATION_AUTO_ORDER_ARM64", default_arm)
+            )
+        else:
+            env_order = str(
+                getattr(self.config, "DIARIZATION_AUTO_ORDER_CPU", default_cpu)
+            )
+
+        order = self._parse_backend_order(env_order)
+        if not order:
+            order = self._parse_backend_order(
+                default_gpu if runtime_profile.get("has_cuda") else default_cpu
+            )
+
+        short_ratio = audio_profile.get("short_speech_ratio")
+        speech_density = audio_profile.get("speech_fragments_per_min")
+        if (
+            runtime_profile.get("has_cuda")
+            and "pyannote_audio" in order
+            and isinstance(short_ratio, (int, float))
+            and isinstance(speech_density, (int, float))
+            and (short_ratio >= 0.45 or speech_density >= 18.0)
+        ):
+            order = [b for b in order if b != "pyannote_audio"]
+            order.insert(1 if order and order[0] == "senko" else 0, "pyannote_audio")
+
+        return order
+
+    @staticmethod
+    def _calc_covered_duration(segments: List[Dict[str, Any]]) -> float:
+        if not segments:
+            return 0.0
+        spans = sorted(
+            [
+                (float(s.get("start", 0.0)), float(s.get("end", 0.0)))
+                for s in segments
+                if float(s.get("end", 0.0)) > float(s.get("start", 0.0))
+            ],
+            key=lambda x: x[0],
+        )
+        if not spans:
+            return 0.0
+        covered = 0.0
+        cur_start, cur_end = spans[0]
+        for start, end in spans[1:]:
+            if start <= cur_end:
+                cur_end = max(cur_end, end)
+                continue
+            covered += cur_end - cur_start
+            cur_start, cur_end = start, end
+        covered += cur_end - cur_start
+        return max(0.0, covered)
+
+    @staticmethod
+    def _calc_ping_pong_penalty(segments: List[Dict[str, Any]]) -> float:
+        if len(segments) < 4:
+            return 0.0
+        sorted_segments = sorted(segments, key=lambda x: float(x.get("start", 0.0)))
+        events = 0
+        for i in range(3, len(sorted_segments)):
+            s0 = sorted_segments[i - 3]
+            s1 = sorted_segments[i - 2]
+            s2 = sorted_segments[i - 1]
+            s3 = sorted_segments[i]
+            a = int(s0.get("speaker_id", 1))
+            b = int(s1.get("speaker_id", 1))
+            c = int(s2.get("speaker_id", 1))
+            d = int(s3.get("speaker_id", 1))
+            if a != b and a == c and b == d:
+                d0 = float(s0.get("end", 0.0)) - float(s0.get("start", 0.0))
+                d1 = float(s1.get("end", 0.0)) - float(s1.get("start", 0.0))
+                d2 = float(s2.get("end", 0.0)) - float(s2.get("start", 0.0))
+                d3 = float(s3.get("end", 0.0)) - float(s3.get("start", 0.0))
+                if max(d0, d1, d2, d3) <= 1.5:
+                    events += 1
+        return min(1.0, events / max(1, len(sorted_segments) - 1))
+
+    @staticmethod
+    def _build_turn_profile(segments: List[Dict[str, Any]]) -> Dict[str, float]:
+        if not segments:
+            return {
+                "median_turn_sec": 0.0,
+                "p25_turn_sec": 0.0,
+                "short_turn_ratio": 0.0,
+                "turns_per_min": 0.0,
+                "avg_turn_sec": 0.0,
+            }
+
+        ordered = sorted(segments, key=lambda x: float(x.get("start", 0.0)))
+        durations = [
+            max(0.0, float(seg.get("end", 0.0)) - float(seg.get("start", 0.0)))
+            for seg in ordered
+        ]
+        durations = [duration for duration in durations if duration > 0.0]
+        if not durations:
+            return {
+                "median_turn_sec": 0.0,
+                "p25_turn_sec": 0.0,
+                "short_turn_ratio": 0.0,
+                "turns_per_min": 0.0,
+                "avg_turn_sec": 0.0,
+            }
+
+        total_span = max(
+            0.001,
+            float(ordered[-1].get("end", 0.0)) - float(ordered[0].get("start", 0.0)),
+        )
+        p25_idx = max(0, int(round((len(durations) - 1) * 0.25)))
+        sorted_durations = sorted(durations)
+        p25 = sorted_durations[p25_idx]
+        short_turn_ratio = sum(1 for duration in durations if duration < 2.0) / max(
+            len(durations),
+            1,
+        )
+        turns_per_min = len(durations) / max(total_span / 60.0, 1e-6)
+
+        return {
+            "median_turn_sec": float(statistics.median(durations)),
+            "p25_turn_sec": float(p25),
+            "short_turn_ratio": float(short_turn_ratio),
+            "turns_per_min": float(turns_per_min),
+            "avg_turn_sec": float(sum(durations) / len(durations)),
+        }
+
+    def _collect_diarization_metrics(
+        self,
+        segments: List[Dict[str, Any]],
+        speaker_mode: str,
+        num_speakers: Optional[int],
+        max_speakers: Optional[int],
+        audio_profile: Optional[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        if not segments:
+            return {
+                "score": 0.0,
+                "n_segments": 0,
+                "n_speakers": 0,
+                "speech_coverage": 0.0,
+                "short_turn_ratio": 1.0,
+                "switches_per_min": 0.0,
+                "ping_pong_penalty": 1.0,
+                "speaker_match_score": 0.0,
+                "balance_score": 0.0,
+            }
+
+        ordered = sorted(segments, key=lambda x: float(x.get("start", 0.0)))
+        durations = [
+            max(0.0, float(seg.get("end", 0.0)) - float(seg.get("start", 0.0)))
+            for seg in ordered
+        ]
+        total_turn = sum(durations)
+        if total_turn <= 0.0:
+            return {
+                "score": 0.0,
+                "n_segments": len(ordered),
+                "n_speakers": 0,
+                "speech_coverage": 0.0,
+                "short_turn_ratio": 1.0,
+                "switches_per_min": 0.0,
+                "ping_pong_penalty": 1.0,
+                "speaker_match_score": 0.0,
+                "balance_score": 0.0,
+            }
+
+        speaker_durations: Dict[int, float] = {}
+        switches = 0
+        prev_sid: Optional[int] = None
+        for seg in ordered:
+            sid = int(seg.get("speaker_id", 1))
+            dur = max(0.0, float(seg.get("end", 0.0)) - float(seg.get("start", 0.0)))
+            speaker_durations[sid] = speaker_durations.get(sid, 0.0) + dur
+            if prev_sid is not None and sid != prev_sid:
+                switches += 1
+            prev_sid = sid
+
+        n_speakers = len(speaker_durations)
+        covered_duration = self._calc_covered_duration(ordered)
+        audio_duration = float((audio_profile or {}).get("duration_sec") or 0.0)
+        if audio_duration <= 0.0:
+            audio_duration = covered_duration
+        speech_coverage = min(1.0, covered_duration / max(audio_duration, 1e-6))
+
+        expected = int(num_speakers or 2) if speaker_mode == "fixed_2" else None
+        if expected:
+            speaker_match_score = max(0.0, 1.0 - (abs(n_speakers - expected) * 0.5))
+        elif max_speakers and n_speakers > int(max_speakers):
+            speaker_match_score = max(
+                0.0,
+                1.0 - ((n_speakers - int(max_speakers)) / max(1, int(max_speakers))),
+            )
+        else:
+            speaker_match_score = 1.0
+
+        shares = [d / total_turn for d in speaker_durations.values() if d > 1e-6]
+        if len(shares) <= 1:
+            balance_score = 0.0
+        else:
+            entropy = -sum(p * math.log(p + 1e-12) for p in shares)
+            max_entropy = math.log(len(shares))
+            balance_score = max(0.0, min(1.0, entropy / max(max_entropy, 1e-6)))
+
+        short_turn_ratio = sum(1 for d in durations if d < 1.0) / max(len(durations), 1)
+        short_turn_score = max(0.0, 1.0 - (short_turn_ratio / 0.7))
+
+        switches_per_min = switches / max(covered_duration / 60.0, 1e-6)
+        switch_score = 1.0
+        if switches_per_min > 14.0:
+            switch_score = max(0.0, 1.0 - ((switches_per_min - 14.0) / 26.0))
+
+        ping_pong_penalty = self._calc_ping_pong_penalty(ordered)
+        ping_pong_score = 1.0 - ping_pong_penalty
+
+        coverage_score = max(0.0, min(1.0, speech_coverage / 0.85))
+
+        score = (
+            0.30 * speaker_match_score
+            + 0.15 * balance_score
+            + 0.15 * short_turn_score
+            + 0.15 * switch_score
+            + 0.15 * ping_pong_score
+            + 0.10 * coverage_score
+        )
+
+        median_turn = statistics.median(durations) if durations else 0.0
+        return {
+            "score": round(max(0.0, min(1.0, score)), 4),
+            "n_segments": len(ordered),
+            "n_speakers": n_speakers,
+            "speaker_match_score": round(speaker_match_score, 4),
+            "balance_score": round(balance_score, 4),
+            "short_turn_ratio": round(short_turn_ratio, 4),
+            "median_turn_sec": round(float(median_turn), 4),
+            "switches_per_min": round(float(switches_per_min), 4),
+            "ping_pong_penalty": round(float(ping_pong_penalty), 4),
+            "speech_coverage": round(float(speech_coverage), 4),
+        }
+
+    def _init_backend_service(self, backend: str) -> None:
+        with self._backend_init_lock:
+            if backend == "senko" and self.senko_diarizer is None:
+                self._init_senko()
+            elif backend == "wespeaker" and self.wespeaker_service is None:
+                self._init_wespeaker()
+            elif backend == "pyannote_rs" and self.pyannote_rs_service is None:
+                self._init_pyannote_rs()
+            elif backend == "pyannote_audio" and self.pyannote_audio_service is None:
+                self._init_pyannote_audio()
+
+    def _diarize_via_backend(
+        self,
+        backend: str,
+        audio_path: str,
+        speaker_mode: str,
+        num_speakers: Optional[int],
+        max_speakers: Optional[int],
+        skip_refinement: bool = False,
+    ) -> List[Dict[str, Any]]:
+        self._set_backend_hints()
+        if backend == "senko":
+            return self._diarize_senko(
+                audio_path=audio_path,
+                speaker_mode=speaker_mode,
+                num_speakers=num_speakers,
+                max_speakers=max_speakers,
+                skip_refinement=skip_refinement,
+            )
+        if backend == "wespeaker":
             return self._diarize_wespeaker(
                 audio_path=audio_path,
                 speaker_mode=speaker_mode,
                 num_speakers=num_speakers,
                 max_speakers=max_speakers,
             )
-        return self._diarize_senko(
-            audio_path=audio_path,
-            speaker_mode=speaker_mode,
-            num_speakers=num_speakers,
-            max_speakers=max_speakers,
-        )
+        if backend == "pyannote_rs":
+            self._init_backend_service("pyannote_rs")
+            if self.pyannote_rs_service is None:
+                raise RuntimeError("backend pyannote-rs не инициализирован")
+            segments = self.pyannote_rs_service.diarize(
+                audio_path=audio_path,
+                speaker_mode=speaker_mode,
+                num_speakers=num_speakers,
+                max_speakers=max_speakers,
+            )
+            if speaker_mode == "fixed_2":
+                segments = self._collapse_to_n_speakers(
+                    segments, int(num_speakers or 2)
+                )
+            elif max_speakers:
+                segments = self._collapse_to_n_speakers(segments, int(max_speakers))
+            return segments
+        if backend == "pyannote_audio":
+            self._init_backend_service("pyannote_audio")
+            if self.pyannote_audio_service is None:
+                raise RuntimeError("backend pyannote.audio не инициализирован")
+            segments = self.pyannote_audio_service.diarize(
+                audio_path=audio_path,
+                speaker_mode=speaker_mode,
+                num_speakers=num_speakers,
+                max_speakers=max_speakers,
+            )
+            if speaker_mode == "fixed_2":
+                segments = self._collapse_to_n_speakers(
+                    segments, int(num_speakers or 2)
+                )
+            elif max_speakers:
+                segments = self._collapse_to_n_speakers(segments, int(max_speakers))
+            return segments
+        raise ValueError(f"Неизвестный backend диаризации: {backend}")
 
     def _diarize_wespeaker(
         self,
@@ -125,6 +850,10 @@ class SpeakerDiarizationService:
         num_speakers: Optional[int] = None,
         max_speakers: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
+        self._init_backend_service("wespeaker")
+        if self.wespeaker_service is None:
+            raise RuntimeError("backend WeSpeaker не инициализирован")
+
         raw_segments = self.wespeaker_service.diarize(
             audio_path=audio_path,
             speaker_mode=speaker_mode,
@@ -161,10 +890,10 @@ class SpeakerDiarizationService:
         return sorted(segments, key=lambda x: x["start"])
 
     def _init_backend(self) -> None:
-        if self.backend == "wespeaker":
-            self._init_wespeaker()
-        else:
-            self._init_senko()
+        if self.backend == "auto":
+            self.logger.info("Auto-режим: включена ленивая инициализация backend-ов")
+            return
+        self._init_backend_service(self.backend)
 
     def _diarize_senko(
         self,
@@ -172,7 +901,12 @@ class SpeakerDiarizationService:
         speaker_mode: str = "fixed_2",
         num_speakers: Optional[int] = None,
         max_speakers: Optional[int] = None,
+        skip_refinement: bool = False,
     ) -> List[Dict[str, Any]]:
+        self._init_backend_service("senko")
+        if self.senko_diarizer is None:
+            raise RuntimeError("backend Senko не инициализирован")
+
         use_librosa = getattr(self.config, "DIARIZATION_RESAMPLE", False)
         normalize_peak = getattr(self.config, "DIARIZATION_NORMALIZE_PEAK", False)
         stereo_split = getattr(self.config, "DIARIZATION_STEREO_SPLIT", False) and (
@@ -285,18 +1019,51 @@ class SpeakerDiarizationService:
                 if speaker_mode == "fixed_2"
                 else (int(max_speakers or 0) or 999)
             )
-            use_raw = (raw_speakers or 0) >= target_speakers and len(
-                raw_segments_senko
-            ) > 0
-            segments_source = raw_segments_senko if use_raw else merged_segments
-            if use_raw:
-                self.logger.info(
-                    "Using raw_segments (raw_speakers=%s, merged_speakers=%s) to preserve speaker boundaries",
-                    raw_speakers,
-                    merged_speakers,
-                )
+            raw_turn_profile = self._build_turn_profile(raw_segments_senko)
+            merged_turn_profile = self._build_turn_profile(merged_segments)
+            self._set_backend_hints(
+                {
+                    "pipeline_turn_profile": raw_turn_profile,
+                    "raw_turn_profile": raw_turn_profile,
+                    "merged_turn_profile": merged_turn_profile,
+                    "raw_segments_count": len(raw_segments_senko),
+                    "merged_segments_count": len(merged_segments),
+                }
+            )
 
-            refine_enabled = getattr(self.config, "DIARIZATION_REFINE_ENABLED", False)
+            def _speaker_count(segments: List[Dict[str, Any]]) -> int:
+                return len({str(seg.get("speaker", "")) for seg in segments})
+
+            merged_count = int(merged_speakers or _speaker_count(merged_segments))
+            raw_count = int(raw_speakers or _speaker_count(raw_segments_senko))
+            merged_keeps_target = (
+                merged_count >= target_speakers and len(merged_segments) > 0
+            )
+            raw_keeps_target = (
+                raw_count >= target_speakers and len(raw_segments_senko) > 0
+            )
+
+            if merged_keeps_target:
+                segments_source = merged_segments
+                self.logger.info(
+                    "Using merged_segments for transcript stability (merged_speakers=%s, raw_speakers=%s)",
+                    merged_count,
+                    raw_count,
+                )
+            elif raw_keeps_target:
+                segments_source = raw_segments_senko
+                self.logger.info(
+                    "Using raw_segments because merged_segments lost target speakers (merged_speakers=%s, raw_speakers=%s)",
+                    merged_count,
+                    raw_count,
+                )
+            else:
+                segments_source = merged_segments or raw_segments_senko
+
+            refine_enabled = (
+                getattr(self.config, "DIARIZATION_REFINE_ENABLED", False)
+                and not skip_refinement
+            )
             if (
                 refine_enabled
                 and centroids
@@ -903,6 +1670,7 @@ class SpeakerDiarizationService:
         self,
         asr_segments: List[Dict[str, Any]],
         diarization_segments: List[Dict[str, Any]],
+        split_boundaries: bool = True,
     ) -> List[Dict[str, Any]]:
         if not asr_segments:
             return []
@@ -930,19 +1698,31 @@ class SpeakerDiarizationService:
                 continue
             start = float(asr_seg["start"])
             end = float(asr_seg["end"])
-            pieces = self._split_asr_segment_by_diarization(
-                start, end, text, diarization_segments
-            )
-            for piece in pieces:
+            if not split_boundaries:
+                speaker = self._speaker_by_overlap(start, end, diarization_segments)
                 mapped.append(
                     {
-                        "start": round(piece["start"], 3),
-                        "end": round(piece["end"], 3),
-                        "text": piece["text"],
-                        "speaker_id": piece["speaker_id"],
-                        "speaker": f"SPEAKER {piece['speaker_id']}",
+                        "start": round(start, 3),
+                        "end": round(end, 3),
+                        "text": text,
+                        "speaker_id": speaker,
+                        "speaker": f"SPEAKER {speaker}",
                     }
                 )
+            else:
+                pieces = self._split_asr_segment_by_diarization(
+                    start, end, text, diarization_segments
+                )
+                for piece in pieces:
+                    mapped.append(
+                        {
+                            "start": round(piece["start"], 3),
+                            "end": round(piece["end"], 3),
+                            "text": piece["text"],
+                            "speaker_id": piece["speaker_id"],
+                            "speaker": f"SPEAKER {piece['speaker_id']}",
+                        }
+                    )
         return mapped
 
     def _split_asr_segment_by_diarization(
@@ -958,49 +1738,242 @@ class SpeakerDiarizationService:
             speaker = self._speaker_by_overlap(start, end, diarization_segments)
             return [{"start": start, "end": end, "text": text, "speaker_id": speaker}]
 
-        pieces: List[Dict[str, Any]] = []
-        for i, (t_start, t_end, speaker_id) in enumerate(turn_boundaries):
+        aligned_pieces: List[Dict[str, Any]] = []
+        for t_start, t_end, speaker_id in turn_boundaries:
             if t_start >= end or t_end <= start:
                 continue
             p_start = max(t_start, start)
             p_end = min(t_end, end)
             if p_end <= p_start:
                 continue
-            overlap_ratio = (p_end - p_start) / (end - start)
-            text_len = len(text)
-            char_count = max(1, round(overlap_ratio * text_len))
-            words = text.split()
-            if not words:
-                continue
-            total_words = len(words)
-            if char_count >= text_len:
-                piece_text = text
+            aligned_pieces.append(
+                {"start": p_start, "end": p_end, "speaker_id": speaker_id}
+            )
+
+        if not aligned_pieces:
+            speaker = self._speaker_by_overlap(start, end, diarization_segments)
+            return [{"start": start, "end": end, "text": text, "speaker_id": speaker}]
+
+        assign_min_turn_sec = float(
+            getattr(self.config, "DIARIZATION_ASSIGN_MIN_TURN_SEC", 0.45)
+        )
+        aligned_pieces = self._collapse_micro_turns_for_split(
+            aligned_pieces,
+            min_turn_sec=assign_min_turn_sec,
+        )
+
+        sentence_pieces = self._assign_sentences_by_diarization(
+            start,
+            end,
+            text,
+            aligned_pieces,
+        )
+        if sentence_pieces:
+            return sentence_pieces
+
+        words = text.split()
+        if not words:
+            speaker = self._speaker_by_overlap(start, end, diarization_segments)
+            return [{"start": start, "end": end, "text": text, "speaker_id": speaker}]
+
+        total_duration = sum(p["end"] - p["start"] for p in aligned_pieces)
+        if total_duration <= 0:
+            speaker = self._speaker_by_overlap(start, end, diarization_segments)
+            return [{"start": start, "end": end, "text": text, "speaker_id": speaker}]
+
+        total_words = len(words)
+        words_left = total_words
+        duration_left = total_duration
+        cursor = 0
+        pieces: List[Dict[str, Any]] = []
+
+        for idx, piece in enumerate(aligned_pieces):
+            part_duration = piece["end"] - piece["start"]
+            parts_left = len(aligned_pieces) - idx
+
+            if idx == len(aligned_pieces) - 1:
+                take_words = words_left
             else:
-                chars_so_far = 0
-                selected_words = []
-                for w in words:
-                    cw = len(w) + (1 if chars_so_far > 0 else 0)
-                    if chars_so_far + cw <= char_count:
-                        selected_words.append(w)
-                        chars_so_far += cw
-                    else:
-                        break
-                piece_text = " ".join(selected_words) if selected_words else ""
-            if not piece_text.strip():
+                proportion = part_duration / max(duration_left, 1e-6)
+                proposed = int(math.floor(proportion * words_left))
+                min_words = 1 if words_left >= parts_left else 0
+                max_words = max(0, words_left - (parts_left - 1))
+                take_words = min(max_words, max(min_words, proposed))
+
+            if take_words <= 0:
+                duration_left -= part_duration
                 continue
+
+            piece_words = words[cursor : cursor + take_words]
+            cursor += take_words
+            words_left -= take_words
+            duration_left -= part_duration
+
+            piece_text = " ".join(piece_words).strip()
+            if not piece_text:
+                continue
+
             pieces.append(
                 {
-                    "start": p_start,
-                    "end": p_end,
+                    "start": piece["start"],
+                    "end": piece["end"],
                     "text": piece_text,
-                    "speaker_id": speaker_id,
+                    "speaker_id": piece["speaker_id"],
                 }
             )
 
         if not pieces:
             speaker = self._speaker_by_overlap(start, end, diarization_segments)
             return [{"start": start, "end": end, "text": text, "speaker_id": speaker}]
+
+        if cursor < total_words:
+            tail = " ".join(words[cursor:]).strip()
+            if tail:
+                pieces[-1]["text"] = (pieces[-1]["text"] + " " + tail).strip()
         return pieces
+
+    def _assign_sentences_by_diarization(
+        self,
+        start: float,
+        end: float,
+        text: str,
+        diarization_pieces: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        sentence_chunks = self._split_text_into_sentence_chunks(text)
+        if len(sentence_chunks) <= 1:
+            return []
+
+        total_words = sum(len(chunk.split()) for chunk in sentence_chunks)
+        if total_words <= 1:
+            return []
+
+        duration = max(0.0, end - start)
+        if duration <= 0.0:
+            return []
+
+        pieces: List[Dict[str, Any]] = []
+        cursor = start
+        consumed_words = 0
+        for idx, chunk in enumerate(sentence_chunks):
+            chunk_words = len(chunk.split())
+            if chunk_words <= 0:
+                continue
+
+            if idx == len(sentence_chunks) - 1:
+                chunk_end = end
+            else:
+                consumed_words += chunk_words
+                ratio = consumed_words / max(total_words, 1)
+                chunk_end = start + (duration * ratio)
+                chunk_end = min(end, max(cursor + 0.05, chunk_end))
+
+            if chunk_end <= cursor:
+                continue
+
+            speaker_id = self._speaker_by_overlap(cursor, chunk_end, diarization_pieces)
+            pieces.append(
+                {
+                    "start": cursor,
+                    "end": chunk_end,
+                    "text": chunk,
+                    "speaker_id": speaker_id,
+                }
+            )
+            cursor = chunk_end
+
+        if len(pieces) <= 1:
+            return []
+
+        merged: List[Dict[str, Any]] = [dict(pieces[0])]
+        for piece in pieces[1:]:
+            prev = merged[-1]
+            if prev["speaker_id"] == piece["speaker_id"]:
+                prev["end"] = piece["end"]
+                prev["text"] = (prev["text"] + " " + piece["text"]).strip()
+            else:
+                merged.append(dict(piece))
+
+        unique_speakers = {piece["speaker_id"] for piece in merged}
+        return merged if len(merged) > 1 and len(unique_speakers) > 1 else []
+
+    @staticmethod
+    def _split_text_into_sentence_chunks(text: str) -> List[str]:
+        if not text:
+            return []
+
+        chunks = [
+            chunk.strip()
+            for chunk in re.split(r"(?<=[.!?…])\s*", text.strip())
+            if chunk and chunk.strip()
+        ]
+        return chunks
+
+    @staticmethod
+    def _collapse_micro_turns_for_split(
+        pieces: List[Dict[str, Any]],
+        min_turn_sec: float,
+    ) -> List[Dict[str, Any]]:
+        if min_turn_sec <= 0.0 or len(pieces) < 3:
+            return pieces
+
+        compact = [
+            {
+                "start": float(p["start"]),
+                "end": float(p["end"]),
+                "speaker_id": int(p["speaker_id"]),
+            }
+            for p in pieces
+        ]
+
+        i = 0
+        while i < len(compact):
+            piece = compact[i]
+            duration = piece["end"] - piece["start"]
+            if duration >= min_turn_sec or len(compact) <= 1:
+                i += 1
+                continue
+
+            prev_idx = i - 1 if i > 0 else None
+            next_idx = i + 1 if i < len(compact) - 1 else None
+
+            merge_prev = False
+            if (
+                prev_idx is not None
+                and compact[prev_idx]["speaker_id"] == piece["speaker_id"]
+            ):
+                merge_prev = True
+            elif (
+                next_idx is not None
+                and compact[next_idx]["speaker_id"] == piece["speaker_id"]
+            ):
+                merge_prev = False
+            elif prev_idx is not None and next_idx is not None:
+                prev_dur = compact[prev_idx]["end"] - compact[prev_idx]["start"]
+                next_dur = compact[next_idx]["end"] - compact[next_idx]["start"]
+                merge_prev = prev_dur >= next_dur
+            elif prev_idx is not None:
+                merge_prev = True
+            elif next_idx is not None:
+                merge_prev = False
+            else:
+                i += 1
+                continue
+
+            if merge_prev and prev_idx is not None:
+                compact[prev_idx]["end"] = piece["end"]
+                compact.pop(i)
+                i = max(0, prev_idx)
+                continue
+
+            if next_idx is not None:
+                compact[next_idx]["start"] = piece["start"]
+                compact.pop(i)
+                i = max(0, i - 1)
+                continue
+
+            i += 1
+
+        return compact
 
     def _find_turn_boundaries(
         self,
@@ -1016,11 +1989,15 @@ class SpeakerDiarizationService:
             sid = int(seg.get("speaker_id", 1))
             if seg_end <= start or seg_start >= end:
                 continue
-            boundary_set.append((seg_start, sid))
-            boundary_set.append((seg_end, sid))
+            boundary_set.append((max(start, seg_start), sid))
+            boundary_set.append((min(end, seg_end), sid))
 
-        if not boundary_set:
-            return [(start, end, 1)]
+        boundary_set.append(
+            (start, self._speaker_by_overlap(start, end, diarization_segments))
+        )
+        boundary_set.append(
+            (end, self._speaker_by_overlap(start, end, diarization_segments))
+        )
 
         unique_times: List[float] = []
         seen: set = set()
@@ -1061,33 +2038,57 @@ class SpeakerDiarizationService:
             )
         if not segments:
             return []
-        sorted_segs = sorted(segments, key=lambda x: x["start"])
-        merged: List[Dict[str, Any]] = []
-        current: Dict[str, Any] = {
-            "start": sorted_segs[0]["start"],
-            "end": sorted_segs[0]["end"],
-            "speaker_id": sorted_segs[0]["speaker_id"],
-        }
-        for seg in sorted_segs[1:]:
-            gap = seg["start"] - current["end"]
-            same_speaker = seg["speaker_id"] == current["speaker_id"]
-            seg_len = seg["end"] - seg["start"]
-            if (
-                same_speaker
-                and gap * 1000 <= merge_gap_ms
-                and seg_len * 1000 >= min_turn_ms
-            ):
-                current["end"] = seg["end"]
-            elif not same_speaker and seg_len * 1000 < min_turn_ms:
-                current["end"] = seg["end"]
-            else:
-                merged.append(current)
-                current = {
-                    "start": seg["start"],
-                    "end": seg["end"],
-                    "speaker_id": seg["speaker_id"],
+
+        sorted_segs = sorted(
+            [
+                {
+                    "start": float(s["start"]),
+                    "end": float(s["end"]),
+                    "speaker_id": int(s.get("speaker_id", 1)),
                 }
-        merged.append(current)
+                for s in segments
+                if float(s.get("end", 0.0)) > float(s.get("start", 0.0))
+            ],
+            key=lambda x: x["start"],
+        )
+        if not sorted_segs:
+            return []
+
+        merged: List[Dict[str, Any]] = [dict(sorted_segs[0])]
+        for seg in sorted_segs[1:]:
+            prev = merged[-1]
+            gap_ms = (seg["start"] - prev["end"]) * 1000.0
+            if prev["speaker_id"] == seg["speaker_id"] and gap_ms <= merge_gap_ms:
+                prev["end"] = max(prev["end"], seg["end"])
+            else:
+                merged.append(dict(seg))
+
+        # suppress short A-B-A ping-pong artifacts
+        i = 1
+        while i < len(merged) - 1:
+            prev = merged[i - 1]
+            cur = merged[i]
+            nxt = merged[i + 1]
+            cur_ms = (cur["end"] - cur["start"]) * 1000.0
+            gap_prev_ms = (cur["start"] - prev["end"]) * 1000.0
+            gap_next_ms = (nxt["start"] - cur["end"]) * 1000.0
+            if (
+                prev["speaker_id"] == nxt["speaker_id"]
+                and cur["speaker_id"] != prev["speaker_id"]
+                and cur_ms <= min_turn_ms
+                and gap_prev_ms <= merge_gap_ms
+                and gap_next_ms <= merge_gap_ms
+            ):
+                prev["end"] = nxt["end"]
+                merged.pop(i + 1)
+                merged.pop(i)
+                continue
+            i += 1
+
+        for seg in merged:
+            seg["start"] = round(float(seg["start"]), 3)
+            seg["end"] = round(float(seg["end"]), 3)
+            seg["speaker"] = f"SPEAKER {int(seg['speaker_id'])}"
         return merged
 
     def build_output_variants(
@@ -1329,6 +2330,29 @@ class SpeakerDiarizationService:
             vad_min_speech_ms,
             merge_gap_sec,
             min_segment_sec,
+        )
+
+    def _init_pyannote_rs(self) -> None:
+        from services.pyannote_rs_diarization import PyannoteRSDiarizationService
+
+        self.pyannote_rs_service = PyannoteRSDiarizationService(self.config)
+        self.logger.info(
+            "Инициализирован pyannote-rs backend (binary=%s)",
+            getattr(self.config, "PYANNOTE_RS_BINARY", "pyannote-rs"),
+        )
+
+    def _init_pyannote_audio(self) -> None:
+        from services.pyannote_audio_diarization import PyannoteAudioDiarizationService
+
+        self.pyannote_audio_service = PyannoteAudioDiarizationService(self.config)
+        self.logger.info(
+            "Инициализирован pyannote.audio backend (model=%s, device=%s)",
+            getattr(
+                self.config,
+                "PYANNOTE_AUDIO_MODEL_ID",
+                "pyannote/speaker-diarization-3.1",
+            ),
+            getattr(self.config, "PYANNOTE_AUDIO_DEVICE", "auto"),
         )
 
     def _init_wespeaker(self) -> None:

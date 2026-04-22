@@ -1,0 +1,19 @@
+services:
+  worker-gpu:
+    build:
+      context: ./worker
+      dockerfile: Dockerfile.gpu
+    env_file:
+      - ./worker/.env
+    environment:
+      - PYTHONUNBUFFERED=1
+      - DIARIZATION_BACKEND=auto
+      - PYANNOTE_AUDIO_DEVICE=cuda
+      - NODE_ID=${GPU_NODE_ID:-worker-gpu-1}
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+    runtime: nvidia
+    restart: always
+    volumes:
+      - ./worker/models:/app/models
+      - ./worker/models/hf:/root/.cache/huggingface

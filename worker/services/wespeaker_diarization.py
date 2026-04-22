@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+from importlib.machinery import ModuleSpec
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -16,7 +17,10 @@ from services.audio_utils import _is_already_16k_mono_wav_fast
 def _find_wespeaker_package_path() -> list:
     import importlib.util
 
-    spec = importlib.util.find_spec("wespeaker")
+    try:
+        spec = importlib.util.find_spec("wespeaker")
+    except ValueError:
+        spec = None
     if spec and spec.submodule_search_locations:
         return list(spec.submodule_search_locations)
     for p in sys.path:
@@ -140,16 +144,22 @@ class WeSpeakerDiarizationService:
         import types
 
         ws_mock = sys.modules.get("wespeaker")
-        if ws_mock is not None and hasattr(ws_mock, "load_model"):
-            return
+        package_paths = _find_wespeaker_package_path()
 
-        ws_pkg = types.ModuleType("wespeaker")
-        ws_pkg.__path__ = _find_wespeaker_package_path()
-        ws_pkg.__package__ = "wespeaker"
-        sys.modules["wespeaker"] = ws_pkg
+        if ws_mock is None:
+            ws_mock = types.ModuleType("wespeaker")
+            sys.modules["wespeaker"] = ws_mock
+
+        ws_mock.__path__ = package_paths
+        ws_mock.__package__ = "wespeaker"
+
+        spec = ModuleSpec(name="wespeaker", loader=None, is_package=True)
+        spec.submodule_search_locations = list(package_paths)
+        ws_mock.__spec__ = spec
 
     def _ensure_model_downloaded(self, model_name: str) -> str:
-        model_dir = os.path.join(os.path.expanduser("~"), ".wespeaker", model_name)
+        base_path = getattr(self.config, "MODEL_PATH", "./models")
+        model_dir = os.path.join(base_path, "wespeaker", model_name)
         if not os.path.exists(model_dir):
             os.makedirs(model_dir, exist_ok=True)
 

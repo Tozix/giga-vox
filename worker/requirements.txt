@@ -25,6 +25,8 @@ git+https://github.com/narcotic-sh/senko.git
 # Лучше разделяет похожие голоса (ResNet221_LM, предобучен на VoxCeleb)
 git+https://github.com/wenet-e2e/wespeaker.git
 
+# Optional pyannote backends вынесены в requirements-pyannote.txt
+
 # Socket.IO клиент (подключение к Master)
 python-socketio[asyncio_client]
 pydantic

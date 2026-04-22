@@ -5,7 +5,7 @@
 set -e
 
 PYANNOTE_RS_VERSION="${PYANNOTE_RS_VERSION:-2.0.1}"
-INSTALL_DIR="${HOME}/.local/bin"
+INSTALL_DIR="${INSTALL_DIR:-${HOME}/.local/bin}"
 FORCE="$1"
 
 if command -v pyannote-rs &>/dev/null && [ -z "$FORCE" ]; then

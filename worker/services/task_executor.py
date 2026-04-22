@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import os
 import platform
+import statistics
 import threading
 import time
 from typing import Any, Callable, Coroutine, Dict, List, Optional
@@ -192,6 +193,87 @@ def _clip_overlapping_segments(segments: list) -> list:
             curr["start"] = round(mid, 3)
         clipped.append(curr)
     return clipped
+
+
+def _build_turn_profile(segments: List[Dict[str, Any]]) -> Dict[str, float]:
+    if not segments:
+        return {
+            "median_turn_sec": 0.0,
+            "p25_turn_sec": 0.0,
+            "short_turn_ratio": 0.0,
+            "turns_per_min": 0.0,
+            "avg_turn_sec": 0.0,
+        }
+
+    ordered = sorted(segments, key=lambda x: float(x.get("start", 0.0)))
+    durations = [
+        max(0.0, float(seg.get("end", 0.0)) - float(seg.get("start", 0.0)))
+        for seg in ordered
+    ]
+    durations = [d for d in durations if d > 0.0]
+    if not durations:
+        return {
+            "median_turn_sec": 0.0,
+            "p25_turn_sec": 0.0,
+            "short_turn_ratio": 0.0,
+            "turns_per_min": 0.0,
+            "avg_turn_sec": 0.0,
+        }
+
+    total_span = max(
+        0.001,
+        float(ordered[-1].get("end", 0.0)) - float(ordered[0].get("start", 0.0)),
+    )
+    p25_idx = max(0, int(round((len(durations) - 1) * 0.25)))
+    sorted_durations = sorted(durations)
+    p25 = sorted_durations[p25_idx]
+    short_turn_ratio = sum(1 for d in durations if d < 2.0) / max(len(durations), 1)
+    turns_per_min = len(durations) / max(total_span / 60.0, 1e-6)
+
+    return {
+        "median_turn_sec": float(statistics.median(durations)),
+        "p25_turn_sec": float(p25),
+        "short_turn_ratio": float(short_turn_ratio),
+        "turns_per_min": float(turns_per_min),
+        "avg_turn_sec": float(sum(durations) / len(durations)),
+    }
+
+
+def _should_use_asr_first(turn_profile: Dict[str, float]) -> bool:
+    median_turn = float(turn_profile.get("median_turn_sec", 0.0))
+    p25_turn = float(turn_profile.get("p25_turn_sec", 0.0))
+    short_ratio = float(turn_profile.get("short_turn_ratio", 0.0))
+    turns_per_min = float(turn_profile.get("turns_per_min", 0.0))
+
+    return (
+        p25_turn < 1.2
+        or short_ratio >= 0.45
+        or turns_per_min >= 18.0
+        or (median_turn < 2.2 and short_ratio >= 0.30)
+    )
+
+
+def _should_use_asr_first_for_backend(
+    turn_profile: Dict[str, float],
+    backend: str,
+) -> bool:
+    if _should_use_asr_first(turn_profile):
+        return True
+
+    if backend != "senko":
+        return False
+
+    median_turn = float(turn_profile.get("median_turn_sec", 0.0))
+    p25_turn = float(turn_profile.get("p25_turn_sec", 0.0))
+    short_ratio = float(turn_profile.get("short_turn_ratio", 0.0))
+    turns_per_min = float(turn_profile.get("turns_per_min", 0.0))
+
+    return (
+        p25_turn < 1.6
+        or short_ratio >= 0.40
+        or turns_per_min >= 16.0
+        or (median_turn < 2.6 and short_ratio >= 0.28)
+    )
 
 
 def _is_already_16k_mono_wav_fast(file_path: str) -> bool:
@@ -513,8 +595,13 @@ async def execute_transcription(
         )
 
         diarization_segments: List[Dict[str, Any]] = []
+        raw_diarization_segments: List[Dict[str, Any]] = []
+        normalized_diarization_segments: List[Dict[str, Any]] = []
         assigned_segments: List[Dict[str, Any]] = []
         diarization_fallback_reason: Optional[str] = None
+        diarization_debug: Dict[str, Any] = {}
+        turn_profile: Dict[str, float] = {}
+        pipeline_mode = "asr_first"
         result: Optional[Dict[str, Any]] = None
         raw_text = ""
         normalized_text = ""
@@ -566,6 +653,8 @@ async def execute_transcription(
                 logger.info(
                     f"Диаризация завершена: {len(diarization_segments)} сегментов"
                 )
+                raw_diarization_segments = list(diarization_segments)
+                diarization_debug = diarizer.get_last_diarization_debug()
                 if progress_callback:
                     await progress_callback(
                         35.0, "transcribing", duration_seconds=duration_seconds
@@ -591,6 +680,32 @@ async def execute_transcription(
                 logger.info(f"Stage 'load_audio_for_asr': {load_audio_time:.2f}s")
 
                 if diarization_segments:
+                    is_mono_audio = bool(
+                        preloaded_audio is not None and preloaded_audio.channels <= 1
+                    )
+                    is_stereo_split = (
+                        _has_overlapping_segments(raw_diarization_segments)
+                        and not is_mono_audio
+                    )
+                    backend_hints = diarization_debug.get("backend_hints", {})
+                    selected_backend = (
+                        diarization_debug.get("selected_backend") or backend
+                    )
+                    pipeline_turn_profile = backend_hints.get("pipeline_turn_profile")
+                    turn_profile = pipeline_turn_profile or _build_turn_profile(
+                        raw_diarization_segments
+                    )
+                    use_asr_then_assign = _should_use_asr_first_for_backend(
+                        turn_profile,
+                        str(selected_backend),
+                    )
+
+                    normalized_diarization_segments = (
+                        diarizer.normalize_segments_for_transcript(diarization_segments)
+                    )
+                    if normalized_diarization_segments:
+                        diarization_segments = normalized_diarization_segments
+
                     single_long = (
                         len(diarization_segments) == 1
                         and (
@@ -599,8 +714,16 @@ async def execute_transcription(
                         )
                         > 60.0
                     )
-                    is_stereo_split = _has_overlapping_segments(diarization_segments)
-                    if single_long:
+                    if use_asr_then_assign:
+                        logger.info(
+                            "ASR-first + boundary-aware assignment: median=%.2fs, p25=%.2fs, short_ratio=%.2f, turns/min=%.1f",
+                            turn_profile.get("median_turn_sec", 0.0),
+                            turn_profile.get("p25_turn_sec", 0.0),
+                            turn_profile.get("short_turn_ratio", 0.0),
+                            turn_profile.get("turns_per_min", 0.0),
+                        )
+                    if single_long or use_asr_then_assign:
+                        pipeline_mode = "asr_first"
                         tick("asr")
                         result = await transcriber.transcribe(
                             common_wav_path,
@@ -616,7 +739,9 @@ async def execute_transcription(
                         normalized_text = result.get("transcriptText", "")
                         asr_segments = result.get("segments", [])
                         assigned_segments = diarizer.assign_speakers_to_asr_segments(
-                            asr_segments, diarization_segments
+                            asr_segments,
+                            normalized_diarization_segments or raw_diarization_segments,
+                            split_boundaries=True,
                         )
                         output_variants = diarizer.build_output_variants(
                             assigned_segments=assigned_segments,
@@ -624,6 +749,7 @@ async def execute_transcription(
                             normalized_text=normalized_text,
                         )
                     elif is_stereo_split:
+                        pipeline_mode = "asr_first"
                         tick("asr")
                         logger.info(
                             "Stereo split: транскрибация каждого канала отдельно..."
@@ -656,8 +782,9 @@ async def execute_transcription(
                                 stereo_err,
                             )
                             diarization_segments = _clip_overlapping_segments(
-                                diarization_segments
+                                raw_diarization_segments
                             )
+                            pipeline_mode = "diarization_first"
                             result = await transcriber.transcribe_by_time_segments(
                                 common_wav_path,
                                 diarization_segments,
@@ -683,10 +810,40 @@ async def execute_transcription(
                                 normalized_text=normalized_text,
                             )
                     else:
+                        pipeline_mode = "diarization_first"
+                        diarization_segments_for_asr = (
+                            diarizer.normalize_segments_for_transcript(
+                                raw_diarization_segments,
+                                min_turn_ms=max(
+                                    int(
+                                        getattr(
+                                            config,
+                                            "DIARIZATION_WORKER_MIN_TURN_MS",
+                                            300,
+                                        )
+                                    ),
+                                    900,
+                                ),
+                                merge_gap_ms=max(
+                                    int(
+                                        getattr(
+                                            config,
+                                            "DIARIZATION_WORKER_MERGE_GAP_MS",
+                                            400,
+                                        )
+                                    ),
+                                    500,
+                                ),
+                            )
+                            or (
+                                normalized_diarization_segments
+                                or raw_diarization_segments
+                            )
+                        )
                         tick("asr")
                         result = await transcriber.transcribe_by_time_segments(
                             common_wav_path,
-                            diarization_segments,
+                            diarization_segments_for_asr,
                             punctuation_mode=punctuation_mode,
                             progress_callback=_make_transcribe_progress_cb(
                                 progress_callback, duration_seconds, 35.0, 90.0
@@ -699,7 +856,9 @@ async def execute_transcription(
                         normalized_text = result.get("transcriptText", "")
                         asr_segments = result.get("segments", [])
                         assigned_segments = diarizer.assign_speakers_to_asr_segments(
-                            asr_segments, diarization_segments
+                            asr_segments,
+                            normalized_diarization_segments or raw_diarization_segments,
+                            split_boundaries=True,
                         )
                         output_variants = diarizer.build_output_variants(
                             assigned_segments=assigned_segments,
@@ -729,8 +888,9 @@ async def execute_transcription(
                         )
                     )
             except Exception as diarization_error:
-                diarization_fallback_reason = f"senko error={diarization_error!s}"
+                diarization_fallback_reason = f"ошибка диаризации={diarization_error!s}"
                 logger.warn(f"Diarization fallback: {diarization_fallback_reason}")
+                pipeline_mode = "asr_first"
                 tick("asr_fallback")
                 result = await transcriber.transcribe(
                     common_wav_path,
@@ -792,6 +952,9 @@ async def execute_transcription(
             )
 
         tick("result_build")
+        configured_backend = getattr(config, "DIARIZATION_BACKEND", "senko")
+        selected_backend = diarization_debug.get("selected_backend")
+        candidate_scores = diarization_debug.get("candidate_scores", [])
         extended_result = {
             "raw_text": raw_text,
             "normalized_text": normalized_text,
@@ -803,20 +966,24 @@ async def execute_transcription(
             "variants": output_variants.get("variants", {}),
             "diarization": {
                 "enabled": diarization_enabled,
-                "backend": getattr(config, "DIARIZATION_BACKEND", "senko")
-                if diarization_enabled
-                else None,
-                "pipeline": "diarization_first"
+                "backend": configured_backend if diarization_enabled else None,
+                "selected_backend": selected_backend if diarization_enabled else None,
+                "pipeline": pipeline_mode
                 if diarization_enabled and not diarization_fallback_reason
                 else "asr_first",
                 "mode": speaker_mode,
                 "num_speakers": num_speakers,
                 "max_speakers": max_speakers,
-                "diarization_segments_count": len(diarization_segments),
+                "diarization_segments_count": len(
+                    raw_diarization_segments or diarization_segments
+                ),
                 "assigned_segments_count": len(assigned_segments),
+                "turn_profile": turn_profile,
+                "candidate_scores": candidate_scores,
+                "audio_profile": diarization_debug.get("audio_profile", {}),
+                "runtime_profile": diarization_debug.get("runtime_profile", {}),
                 "fallback_reason": diarization_fallback_reason,
             },
-            "stage_timing": {k: round(v, 3) for k, v in stage_timers.items()},
         }
 
         import sys
@@ -827,12 +994,16 @@ async def execute_transcription(
             f"text_len={len(normalized_text)}, duration={duration_seconds}s"
         )
 
+        result_build_time = tock("result_build")
+        extended_result["stage_timing"] = {
+            k: round(v, 3) for k, v in stage_timers.items()
+        }
+
         if progress_callback:
             await progress_callback(
                 95.0, "saving_result", duration_seconds=duration_seconds
             )
 
-        result_build_time = tock("result_build")
         logger.info(f"Stage 'result_build': {result_build_time:.3f}s")
         total_time = sum(v for k, v in stage_timers.items() if k not in ("download",))
         logger.info(

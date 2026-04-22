@@ -1,0 +1,7 @@
+# Опциональные зависимости диаризации (качество/GPU)
+# Установка по необходимости:
+#   pip install -r requirements-pyannote.txt
+
+pyannote.audio>=3.3,<4.0
+# pyannote-rs включает CLI-бинарь на поддерживаемых платформах
+pyannote-rs>=2.0.0
