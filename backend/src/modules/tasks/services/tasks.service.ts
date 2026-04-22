@@ -31,7 +31,9 @@ export class TasksService {
     filePath?: string,
   ) {
     const taskId = uuidv4();
-    this.logger.log(`Создание задачи: ${taskId}, audioUrl=${dto.audioUrl || '-'}, filePath=${filePath || '-'}`);
+    this.logger.log(
+      `Создание задачи: ${taskId}, audioUrl=${dto.audioUrl || '-'}, filePath=${filePath || '-'}`,
+    );
 
     if (dto.audioUrl || filePath) {
       const recentWindow = new Date(Date.now() - 60000);
@@ -61,8 +63,12 @@ export class TasksService {
       }
 
       if (duplicateTaskId) {
-        this.logger.warn(`Дубликат отклонён: задача ${duplicateTaskId} уже в очереди/обработке`);
-        throw new Error(`Задача с таким файлом уже выполняется: ${duplicateTaskId}`);
+        this.logger.warn(
+          `Дубликат отклонён: задача ${duplicateTaskId} уже в очереди/обработке`,
+        );
+        throw new Error(
+          `Задача с таким файлом уже выполняется: ${duplicateTaskId}`,
+        );
       }
     }
 
@@ -275,19 +281,19 @@ export class TasksService {
    * Собирает агрегированную статистику по статусам всех задач
    */
   async getStatistics() {
-    const [total, completed, failed, pending] = await Promise.all([
-      this.prisma.transcriptionTask.count(),
-      this.prisma.transcriptionTask.count({
-        where: { status: TaskStatus.COMPLETED },
-      }),
-      this.prisma.transcriptionTask.count({
-        where: { status: TaskStatus.FAILED },
-      }),
-      this.prisma.transcriptionTask.count({
-        where: { status: TaskStatus.PENDING },
-      }),
-    ]);
-    return { total, completed, failed, pending };
+    const groups = await this.prisma.transcriptionTask.groupBy({
+      by: ['status'],
+      _count: true,
+    });
+    const result = { total: 0, completed: 0, failed: 0, pending: 0 };
+    for (const g of groups) {
+      const count = g._count;
+      result.total += count;
+      if (g.status === TaskStatus.COMPLETED) result.completed = count;
+      else if (g.status === TaskStatus.FAILED) result.failed = count;
+      else if (g.status === TaskStatus.PENDING) result.pending = count;
+    }
+    return result;
   }
 
   /**
@@ -295,7 +301,8 @@ export class TasksService {
    */
   async getAllTasksForMonitoring(filters: FiltersDto) {
     const { page = 1, limit = 100, status } = filters;
-    const skip = (page - 1) * limit;
+    const cappedLimit = Math.min(limit, 200);
+    const skip = (page - 1) * cappedLimit;
     const validStatuses = Object.values(TaskStatus);
     const statusList: TaskStatus[] =
       status
@@ -312,7 +319,7 @@ export class TasksService {
       this.prisma.transcriptionTask.findMany({
         where,
         skip,
-        take: limit,
+        take: cappedLimit,
         orderBy: { createdAt: 'desc' },
         select: {
           id: true,

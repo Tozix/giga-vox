@@ -1,9 +1,10 @@
 import { apiService } from '@/services/api'
 import type { QueueStateResponse, TaskResponse, TaskStatus } from '@/types/api'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 
 const POLL_INTERVAL_MS = 5000
+const MAX_BACKOFF_MS = 60000
 const STATUS_COLORS: Record<TaskStatus, { bg: string; text: string; border: string; label: string }> = {
   PENDING: { bg: 'bg-amber-500/20', text: 'text-amber-400', border: 'border-amber-500/30', label: 'В очереди' },
   PROCESSING: { bg: 'bg-indigo-500/20', text: 'text-indigo-400', border: 'border-indigo-500/30', label: 'Обрабатывается' },
@@ -96,6 +97,7 @@ export const MonitoringPage = () => {
   const [showFilters, setShowFilters] = useState(false)
   const [sortBy, setSortBy] = useState<'createdAt' | 'startedAt' | 'duration' | 'fileSize'>('createdAt')
   const [sortDesc, setSortDesc] = useState(true)
+  const consecutiveErrors = useRef(0)
 
   const fetchData = useCallback(async () => {
     try {
@@ -107,9 +109,11 @@ export const MonitoringPage = () => {
       setTasks(allTasks.data)
       setQueueState(queue.nodes)
       setError('')
+      consecutiveErrors.current = 0
     } catch (e: any) {
       const msg = e.response?.data?.message || e.message || 'Ошибка загрузки'
       setError(msg)
+      consecutiveErrors.current++
       console.warn('Monitoring fetch error:', msg)
     } finally {
       setLoading(false)
@@ -118,8 +122,20 @@ export const MonitoringPage = () => {
 
   useEffect(() => {
     fetchData()
-    const interval = setInterval(fetchData, POLL_INTERVAL_MS)
-    return () => clearInterval(interval)
+    let timeoutId: ReturnType<typeof setTimeout>
+
+    const scheduleNext = () => {
+      const delay = consecutiveErrors.current > 0
+        ? Math.min(POLL_INTERVAL_MS * Math.pow(2, consecutiveErrors.current - 1), MAX_BACKOFF_MS)
+        : POLL_INTERVAL_MS
+      timeoutId = setTimeout(async () => {
+        await fetchData()
+        scheduleNext()
+      }, delay)
+    }
+
+    scheduleNext()
+    return () => clearTimeout(timeoutId)
   }, [fetchData])
 
   useEffect(() => {
@@ -251,7 +267,7 @@ export const MonitoringPage = () => {
         <div>
           <h1 className="text-2xl font-bold text-white">Мониторинг</h1>
           <p className="mt-1 text-sm text-gray-500">
-            {filteredTasks.length} из {tasks.length} задач • Обновляется каждые 3 сек
+            {filteredTasks.length} из {tasks.length} задач{error ? ' • Данные могут быть устаревшими' : ''}
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -275,6 +291,9 @@ export const MonitoringPage = () => {
       {error && (
         <div className="rounded-lg bg-red-500/10 border border-red-500/20 px-4 py-3">
           <p className="text-sm text-red-400">{error}</p>
+          {tasks.length > 0 && (
+            <p className="text-xs text-red-400/70 mt-1">Отображаются данные последнего успешного запроса</p>
+          )}
         </div>
       )}
 

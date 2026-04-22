@@ -26,7 +26,7 @@ class ApiService {
     this.api = axios.create({
       baseURL: config.apiUrl,
       headers: { 'Content-Type': 'application/json' },
-      timeout: 15000,
+      timeout: 30000,
     })
 
     this.api.interceptors.request.use((cfg) => {
@@ -142,6 +142,7 @@ class ApiService {
   async getAllTasks(page = 1, limit = 100, status?: string): Promise<TasksPaginateResponse> {
     const res = await this.api.get<TasksPaginateResponse>('/api/v1/transcription/all', {
       params: { page, limit, ...(status ? { status } : {}) },
+      timeout: 30000,
     })
     return res.data
   }
@@ -153,7 +154,9 @@ class ApiService {
   }
 
   async getQueueState(): Promise<import('@/types/api').QueueStateResponse> {
-    const res = await this.api.get<import('@/types/api').QueueStateResponse>('/api/v1/workers/queue-state')
+    const res = await this.api.get<import('@/types/api').QueueStateResponse>('/api/v1/workers/queue-state', {
+      timeout: 30000,
+    })
     return res.data
   }
 }

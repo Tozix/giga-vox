@@ -74,6 +74,7 @@ model TranscriptionTask {
   events           TaskEvent[]
 
   @@index([taskId])
+  @@index([tokenId])
   @@index([assignedNodeId])
   @@index([status, createdAt(sort: desc)])
   @@index([createdAt(sort: desc)])
@@ -120,6 +121,8 @@ model TokenStatistics {
   textCharacters Int      @default(0) @map("text_characters")
   token          Token    @relation(fields: [tokenId], references: [id])
 
+  @@unique([tokenId, date])
+  @@index([tokenId])
   @@index([date])
   @@map("token_statistics")
 }
