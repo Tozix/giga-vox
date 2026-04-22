@@ -18,8 +18,13 @@ import json
 import os
 import sys
 import time
+import warnings
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List
+
+warnings.filterwarnings("ignore", message=".*load_with_torchcodec.*")
+warnings.filterwarnings("ignore", message=".*StreamingMediaDecoder.*")
+warnings.filterwarnings("ignore", message=".*apply_effects_file.*")
 
 _worker_root = os.path.realpath(os.path.join(os.path.dirname(__file__), ".."))
 if _worker_root not in sys.path:

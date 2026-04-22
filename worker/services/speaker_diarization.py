@@ -1098,13 +1098,19 @@ class SpeakerDiarizationService:
     ) -> Dict[str, Any]:
         speaker_lines: List[str] = []
         speaker_ts_lines: List[str] = []
+        prev_speaker: Optional[str] = None
         for seg in assigned_segments:
             speaker = seg.get("speaker", "SPEAKER 1")
             text = seg.get("text") or ""
-            speaker_lines.append(f"{speaker}: {text}")
-            speaker_ts_lines.append(
-                f"[{self._fmt_ts(seg['start'])} - {self._fmt_ts(seg['end'])}] {speaker}: {text}"
-            )
+            if speaker == prev_speaker and speaker_lines:
+                speaker_lines[-1] = speaker_lines[-1] + " " + text
+                speaker_ts_lines[-1] = speaker_ts_lines[-1] + " " + text
+            else:
+                speaker_lines.append(f"{speaker}: {text}")
+                speaker_ts_lines.append(
+                    f"[{self._fmt_ts(seg['start'])} - {self._fmt_ts(seg['end'])}] {speaker}: {text}"
+                )
+            prev_speaker = speaker
 
         return {
             "raw_text": raw_text or "",
@@ -1165,13 +1171,21 @@ class SpeakerDiarizationService:
                     "speaker": "SPEAKER 1",
                 }
             )
-        speaker_lines = [
-            f"{seg['speaker']}: {seg.get('text') or ''}" for seg in assigned
-        ]
-        speaker_ts_lines = [
-            f"[{SpeakerDiarizationService._fmt_ts(s['start'])} - {SpeakerDiarizationService._fmt_ts(s['end'])}] {s['speaker']}: {s.get('text') or ''}"
-            for s in assigned
-        ]
+        speaker_lines: List[str] = []
+        speaker_ts_lines: List[str] = []
+        prev_speaker: Optional[str] = None
+        for seg in assigned:
+            sp = seg["speaker"]
+            text = seg.get("text") or ""
+            if sp == prev_speaker and speaker_lines:
+                speaker_lines[-1] = speaker_lines[-1] + " " + text
+                speaker_ts_lines[-1] = speaker_ts_lines[-1] + " " + text
+            else:
+                speaker_lines.append(f"{sp}: {text}")
+                speaker_ts_lines.append(
+                    f"[{SpeakerDiarizationService._fmt_ts(seg['start'])} - {SpeakerDiarizationService._fmt_ts(seg['end'])}] {sp}: {text}"
+                )
+            prev_speaker = sp
         return {
             "raw_text": raw_text or "",
             "normalized_text": normalized_text or "",

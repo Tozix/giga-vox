@@ -21,8 +21,13 @@ import signal
 import threading
 import time
 import uuid
+import warnings
 from pathlib import Path
 from typing import Any, Dict, List, Set, Tuple
+
+warnings.filterwarnings("ignore", message=".*load_with_torchcodec.*")
+warnings.filterwarnings("ignore", message=".*StreamingMediaDecoder.*")
+warnings.filterwarnings("ignore", message=".*apply_effects_file.*")
 from urllib.parse import urlencode, urlparse, urlunparse
 
 import aiohttp
