@@ -169,7 +169,10 @@ class SpeakerDiarizationService:
         candidate_scores: List[Dict[str, Any]] = []
         probe_selection: Dict[str, Any] = {}
 
-        if self.backend == "pyannote_rs":
+        if (
+            self.backend == "pyannote_rs"
+            and self._get_diarization_profile() != "fast_cpu"
+        ):
             probe_candidates = ["pyannote_rs", "senko", "wespeaker"]
             probe_result = self._select_backend_by_probes(
                 audio_path=audio_path,
@@ -250,13 +253,17 @@ class SpeakerDiarizationService:
             and speaker_mode == "fixed_2"
             and float(metrics.get("switches_per_min", 0.0)) < 6.0
         )
-        should_try_fallback = selected_backend == "pyannote_rs" and (
-            pyannote_rs_low_switch
-            or not self._check_diarization_quality(
-                segments,
-                speaker_mode,
-                num_speakers,
-                max_speakers,
+        should_try_fallback = (
+            selected_backend == "pyannote_rs"
+            and self._get_diarization_profile() != "fast_cpu"
+            and (
+                pyannote_rs_low_switch
+                or not self._check_diarization_quality(
+                    segments,
+                    speaker_mode,
+                    num_speakers,
+                    max_speakers,
+                )
             )
         )
         if should_try_fallback:
@@ -610,6 +617,20 @@ class SpeakerDiarizationService:
 
     def _set_backend_hints(self, payload: Optional[Dict[str, Any]] = None) -> None:
         self._last_backend_hints = dict(payload or {})
+
+    def _get_diarization_profile(self) -> str:
+        return str(getattr(self.config, "DIARIZATION_PROFILE", "auto")).strip().lower()
+
+    def _should_use_expensive_senko_postprocessing(
+        self,
+        audio_duration_sec: float,
+    ) -> bool:
+        profile = self._get_diarization_profile()
+        if profile == "fast_cpu":
+            return False
+        if profile == "balanced_cpu" and audio_duration_sec >= 180.0:
+            return False
+        return True
 
     @staticmethod
     def _parse_backend_order(value: str) -> List[str]:
@@ -1455,6 +1476,7 @@ class SpeakerDiarizationService:
         )
 
         audio_seg = _load_audio_pydub(audio_path)
+        audio_duration_sec = max(0.0, len(audio_seg) / 1000.0)
         is_stereo = audio_seg.channels >= 2
         if stereo_split and is_stereo:
             return self._diarize_stereo_split(audio_path, use_librosa, normalize_peak)
@@ -1613,6 +1635,9 @@ class SpeakerDiarizationService:
                 getattr(self.config, "DIARIZATION_REFINE_ENABLED", False)
                 and not skip_refinement
             )
+            expensive_postprocessing = self._should_use_expensive_senko_postprocessing(
+                audio_duration_sec
+            )
             if (
                 refine_enabled
                 and centroids
@@ -1620,7 +1645,13 @@ class SpeakerDiarizationService:
                 and tmp_path
                 and os.path.exists(tmp_path)
             ):
-                if self._is_unbalanced(segments_source, threshold=2.5):
+                if not expensive_postprocessing:
+                    self.logger.info(
+                        "Skipping expensive senko post-processing for profile=%s duration=%.1fs",
+                        self._get_diarization_profile(),
+                        audio_duration_sec,
+                    )
+                elif self._is_unbalanced(segments_source, threshold=2.5):
                     self.logger.info(
                         "Unbalanced speakers detected, trying fine-grained re-clustering..."
                     )
@@ -1644,27 +1675,12 @@ class SpeakerDiarizationService:
                             )
                     except Exception as e:
                         self.logger.warn("Fine-grained re-clustering failed: %s", e)
-                    try:
-                        reclustered = self._full_fine_recluster(
-                            tmp_path, vad_segments_raw, target_speakers
+                    if centroids:
+                        self.logger.info(
+                            "Re-clustering still unbalanced, falling back to refinement"
                         )
-                        if reclustered and not self._is_unbalanced(
-                            reclustered, threshold=2.5
-                        ):
-                            self.logger.info(
-                                "Re-clustering OK: %d segments (balanced)",
-                                len(reclustered),
-                            )
-                            segments_source = reclustered
-                            centroids = {}
-                        else:
-                            self.logger.info(
-                                "Re-clustering still unbalanced, falling back to refinement"
-                            )
-                    except Exception as e:
-                        self.logger.warn("Fine-grained re-clustering failed: %s", e)
 
-                if centroids and len(segments_source) > 0:
+                if expensive_postprocessing and centroids and len(segments_source) > 0:
                     try:
                         segments_source = self._refine_speaker_boundaries(
                             segments_source, centroids, tmp_path, vad_segments_raw
