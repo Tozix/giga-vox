@@ -109,27 +109,67 @@ class Config:
         os.getenv("DIARIZATION_STEREO_SPLIT", "false")
     )
     # VAD порог чувствительности (ниже = больше речи обнаруживается, лучше для тихих спикеров).
-    DIARIZATION_VAD_THRESHOLD = float(os.getenv("DIARIZATION_VAD_THRESHOLD", "0.45"))
+    DIARIZATION_VAD_THRESHOLD = float(os.getenv("DIARIZATION_VAD_THRESHOLD", "0.52"))
     # VAD минимальная пауза между речевыми сегментами (мс). Меньше = больше разбиений.
     DIARIZATION_VAD_MIN_SILENCE_MS = int(
-        os.getenv("DIARIZATION_VAD_MIN_SILENCE_MS", "50")
+        os.getenv("DIARIZATION_VAD_MIN_SILENCE_MS", "120")
     )
     # VAD минимальная длительность речевого сегмента (мс). Меньше = короче реплики.
     DIARIZATION_VAD_MIN_SPEECH_MS = int(
-        os.getenv("DIARIZATION_VAD_MIN_SPEECH_MS", "150")
+        os.getenv("DIARIZATION_VAD_MIN_SPEECH_MS", "250")
     )
     # Senko: максимальный gap (сек) для слияния сегментов одного спикера. Меньше = больше сегментов.
-    DIARIZATION_MERGE_GAP_SEC = float(os.getenv("DIARIZATION_MERGE_GAP_SEC", "1.5"))
+    DIARIZATION_MERGE_GAP_SEC = float(os.getenv("DIARIZATION_MERGE_GAP_SEC", "0.7"))
     # Senko: минимальная длительность сегмента (сек). Короче — удаляются. Меньше = сохраняем короткие реплики.
-    DIARIZATION_MIN_SEGMENT_SEC = float(os.getenv("DIARIZATION_MIN_SEGMENT_SEC", "0.3"))
+    DIARIZATION_MIN_SEGMENT_SEC = float(os.getenv("DIARIZATION_MIN_SEGMENT_SEC", "0.4"))
     # Worker: gap для слияния одного спикера в normalize_segments_for_transcript (мс).
     DIARIZATION_WORKER_MERGE_GAP_MS = int(
-        os.getenv("DIARIZATION_WORKER_MERGE_GAP_MS", "500")
+        os.getenv("DIARIZATION_WORKER_MERGE_GAP_MS", "400")
     )
     # Worker: минимальная длительность реплики в normalize_segments_for_transcript (мс).
     DIARIZATION_WORKER_MIN_TURN_MS = int(
-        os.getenv("DIARIZATION_WORKER_MIN_TURN_MS", "300")
+        os.getenv("DIARIZATION_WORKER_MIN_TURN_MS", "250")
     )
+    # Refinement: уточнение границ спикеров через sliding window embeddings.
+    DIARIZATION_REFINE_ENABLED = str_to_bool(
+        os.getenv("DIARIZATION_REFINE_ENABLED", "true")
+    )
+    # Refinement: минимальная длина сегмента (сек) для запуска refinement.
+    DIARIZATION_REFINE_THRESHOLD_SEC = float(
+        os.getenv("DIARIZATION_REFINE_THRESHOLD_SEC", "2.5")
+    )
+    # Refinement: размер sliding window (сек) для извлечения эмбеддингов.
+    DIARIZATION_REFINE_WINDOW_SEC = float(
+        os.getenv("DIARIZATION_REFINE_WINDOW_SEC", "0.75")
+    )
+    # Refinement: шаг sliding window (сек).
+    DIARIZATION_REFINE_SHIFT_SEC = float(
+        os.getenv("DIARIZATION_REFINE_SHIFT_SEC", "0.25")
+    )
+    # Refinement: минимальная длина подсегмента после refinement (сек).
+    DIARIZATION_REFINE_MIN_SUBSEG_SEC = float(
+        os.getenv("DIARIZATION_REFINE_MIN_SUBSEG_SEC", "0.4")
+    )
+
+    # Выбор backend диаризации: senko (CAMPPlus) или wespeaker (ResNet221_LM)
+    DIARIZATION_BACKEND = os.getenv("DIARIZATION_BACKEND", "senko").strip().lower()
+
+    # WeSpeaker: предобученная модель (english=ResNet221_LM, chinese=ResNet34_LM, campplus, eres2net)
+    WESPEAKER_MODEL = os.getenv("WESPEAKER_MODEL", "english").strip()
+    # WeSpeaker: устройство (auto|cpu|cuda)
+    WESPEAKER_DEVICE = os.getenv("WESPEAKER_DEVICE", "auto").strip()
+    # WeSpeaker: алгоритм кластеризации (agglomerative|spectral)
+    WESPEAKER_CLUSTERING = (
+        os.getenv("WESPEAKER_CLUSTERING", "agglomerative").strip().lower()
+    )
+    # WeSpeaker: размер sliding window для извлечения эмбеддингов (сек)
+    WESPEAKER_WINDOW_SECS = float(os.getenv("WESPEAKER_WINDOW_SECS", "1.5"))
+    # WeSpeaker: шаг sliding window (сек)
+    WESPEAKER_SHIFT_SECS = float(os.getenv("WESPEAKER_SHIFT_SECS", "0.75"))
+    # WeSpeaker: минимальная длина подсегмента после кластеризации (сек)
+    WESPEAKER_MIN_SUBSEG_SEC = float(os.getenv("WESPEAKER_MIN_SUBSEG_SEC", "0.4"))
+    # WeSpeaker: размер батча для извлечения эмбеддингов
+    WESPEAKER_BATCH_SIZE = int(os.getenv("WESPEAKER_BATCH_SIZE", "32"))
 
     @staticmethod
     def compute_runtime_limits() -> dict:

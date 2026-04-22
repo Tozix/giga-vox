@@ -21,6 +21,10 @@ transformers
 # senko — CPU baseline (быстрый, всегда работает)
 git+https://github.com/narcotic-sh/senko.git
 
+# WeSpeaker — альтернативный embedding backend (DIARIZATION_BACKEND=wespeaker)
+# Лучше разделяет похожие голоса (ResNet221_LM, предобучен на VoxCeleb)
+git+https://github.com/wenet-e2e/wespeaker.git
+
 # Socket.IO клиент (подключение к Master)
 python-socketio[asyncio_client]
 pydantic

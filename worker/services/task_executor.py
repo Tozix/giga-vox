@@ -125,12 +125,14 @@ async def _get_or_load_diarizer() -> SpeakerDiarizationService:
         _speaker_diarizer = await asyncio.get_event_loop().run_in_executor(
             None, _create
         )
-    logger.info("Сервис диаризации senko загружен")
+    logger.info(
+        f"Сервис диаризации загружен (backend={getattr(config, 'DIARIZATION_BACKEND', 'senko')})"
+    )
     return _speaker_diarizer
 
 
 async def preload_models():
-    """Предзагрузить модели при старте: MODEL_TYPE (дефолтная) + PRELOAD_MODELS + senko diarizer."""
+    """Предзагрузить модели при старте: MODEL_TYPE (дефолтная) + PRELOAD_MODELS + diarizer."""
     to_load = list(Config.parse_preload_models())
     default = config.MODEL_TYPE
     if default not in to_load and default in config.ASR_MODELS:
@@ -144,7 +146,9 @@ async def preload_models():
             logger.warn(f"Модель {m} не в ASR_MODELS, пропуск")
     if getattr(config, "DIARIZATION_ENABLED", True):
         await _get_or_load_diarizer()
-        logger.info("Senko diarizer предзагружен при старте")
+        logger.info(
+            f"Диаризатор предзагружен (backend={getattr(config, 'DIARIZATION_BACKEND', 'senko')})"
+        )
 
 
 async def close_models():
@@ -171,6 +175,23 @@ def _has_overlapping_segments(segments: list) -> bool:
         if curr_start < prev_end:
             return True
     return False
+
+
+def _clip_overlapping_segments(segments: list) -> list:
+    """Обрезает перекрытия между соседними сегментами разных спикеров."""
+    if len(segments) < 2:
+        return segments
+    sorted_segs = sorted(segments, key=lambda x: x["start"])
+    clipped = [dict(sorted_segs[0])]
+    for i in range(1, len(sorted_segs)):
+        prev = clipped[-1]
+        curr = dict(sorted_segs[i])
+        if float(curr["start"]) < float(prev["end"]):
+            mid = (float(curr["start"]) + float(prev["end"])) / 2.0
+            prev["end"] = round(mid, 3)
+            curr["start"] = round(mid, 3)
+        clipped.append(curr)
+    return clipped
 
 
 def _is_already_16k_mono_wav_fast(file_path: str) -> bool:
@@ -524,7 +545,8 @@ async def execute_transcription(
                     await progress_callback(
                         5.0, "diarization", duration_seconds=duration_seconds
                     )
-                logger.info("Начало диаризации (senko)...")
+                backend = getattr(config, "DIARIZATION_BACKEND", "senko")
+                logger.info("Начало диаризации (%s)...", backend)
                 tick("diarization")
                 diarizer = await _get_or_load_diarizer()
 
@@ -606,26 +628,60 @@ async def execute_transcription(
                         logger.info(
                             "Stereo split: транскрибация каждого канала отдельно..."
                         )
-                        result = await _transcribe_stereo_split(
-                            common_wav_path,
-                            transcriber,
-                            diarizer,
-                            punctuation_mode,
-                            progress_callback,
-                            duration_seconds,
-                            preloaded_audio=preloaded_audio,
-                        )
-                        asr_time = tock("asr")
-                        logger.info(f"Stage 'asr': {asr_time:.2f}s")
-                        raw_text = result.get("raw_text", "")
-                        normalized_text = result.get("transcriptText", "")
-                        asr_segments = result.get("segments", [])
-                        assigned_segments = asr_segments
-                        output_variants = diarizer.build_output_variants(
-                            assigned_segments=assigned_segments,
-                            raw_text=raw_text,
-                            normalized_text=normalized_text,
-                        )
+                        try:
+                            result = await _transcribe_stereo_split(
+                                common_wav_path,
+                                transcriber,
+                                diarizer,
+                                punctuation_mode,
+                                progress_callback,
+                                duration_seconds,
+                                preloaded_audio=preloaded_audio,
+                            )
+                            asr_time = tock("asr")
+                            logger.info(f"Stage 'asr': {asr_time:.2f}s")
+                            raw_text = result.get("raw_text", "")
+                            normalized_text = result.get("transcriptText", "")
+                            asr_segments = result.get("segments", [])
+                            assigned_segments = asr_segments
+                            output_variants = diarizer.build_output_variants(
+                                assigned_segments=assigned_segments,
+                                raw_text=raw_text,
+                                normalized_text=normalized_text,
+                            )
+                        except Exception as stereo_err:
+                            tock("asr_stereo_failed")
+                            logger.warn(
+                                "Stereo split не удался (%s), fallback на segment-by-segment с диаризацией",
+                                stereo_err,
+                            )
+                            diarization_segments = _clip_overlapping_segments(
+                                diarization_segments
+                            )
+                            result = await transcriber.transcribe_by_time_segments(
+                                common_wav_path,
+                                diarization_segments,
+                                punctuation_mode=punctuation_mode,
+                                progress_callback=_make_transcribe_progress_cb(
+                                    progress_callback, duration_seconds, 35.0, 90.0
+                                ),
+                                preloaded_audio=preloaded_audio,
+                            )
+                            asr_time = tock("asr")
+                            logger.info(f"Stage 'asr': {asr_time:.2f}s")
+                            raw_text = result.get("raw_text", "")
+                            normalized_text = result.get("transcriptText", "")
+                            asr_segments = result.get("segments", [])
+                            assigned_segments = (
+                                diarizer.assign_speakers_to_asr_segments(
+                                    asr_segments, diarization_segments
+                                )
+                            )
+                            output_variants = diarizer.build_output_variants(
+                                assigned_segments=assigned_segments,
+                                raw_text=raw_text,
+                                normalized_text=normalized_text,
+                            )
                     else:
                         tick("asr")
                         result = await transcriber.transcribe_by_time_segments(
@@ -747,7 +803,9 @@ async def execute_transcription(
             "variants": output_variants.get("variants", {}),
             "diarization": {
                 "enabled": diarization_enabled,
-                "backend": "senko" if diarization_enabled else None,
+                "backend": getattr(config, "DIARIZATION_BACKEND", "senko")
+                if diarization_enabled
+                else None,
                 "pipeline": "diarization_first"
                 if diarization_enabled and not diarization_fallback_reason
                 else "asr_first",

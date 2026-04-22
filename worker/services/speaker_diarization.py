@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import torch
 from pydub import AudioSegment
+from sklearn.metrics.pairwise import cosine_similarity
 
 from config.config import Config
 from logger import NestLogger
@@ -91,8 +92,10 @@ class SpeakerDiarizationService:
             context="Diarization",
         )
         self.max_speakers = int(getattr(config, "DIARIZATION_MAX_SPEAKERS", 6))
+        self.backend = getattr(config, "DIARIZATION_BACKEND", "senko").strip().lower()
         self.senko_diarizer = None
-        self._init_senko()
+        self.wespeaker_service = None
+        self._init_backend()
 
     def diarize(
         self,
@@ -101,12 +104,67 @@ class SpeakerDiarizationService:
         num_speakers: Optional[int] = None,
         max_speakers: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
+        if self.backend == "wespeaker":
+            return self._diarize_wespeaker(
+                audio_path=audio_path,
+                speaker_mode=speaker_mode,
+                num_speakers=num_speakers,
+                max_speakers=max_speakers,
+            )
         return self._diarize_senko(
             audio_path=audio_path,
             speaker_mode=speaker_mode,
             num_speakers=num_speakers,
             max_speakers=max_speakers,
         )
+
+    def _diarize_wespeaker(
+        self,
+        audio_path: str,
+        speaker_mode: str = "fixed_2",
+        num_speakers: Optional[int] = None,
+        max_speakers: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        raw_segments = self.wespeaker_service.diarize(
+            audio_path=audio_path,
+            speaker_mode=speaker_mode,
+            num_speakers=num_speakers,
+            max_speakers=max_speakers,
+        )
+        if not raw_segments:
+            return []
+
+        label_map: Dict[str, int] = {}
+        next_id = 1
+        segments: List[Dict[str, Any]] = []
+        for seg in raw_segments:
+            raw_label = str(seg.get("speaker", "SPEAKER_01"))
+            if raw_label not in label_map:
+                label_map[raw_label] = next_id
+                next_id += 1
+            speaker_id = label_map[raw_label]
+            segments.append(
+                {
+                    "start": round(float(seg.get("start", 0.0)), 3),
+                    "end": round(float(seg.get("end", 0.0)), 3),
+                    "speaker_id": speaker_id,
+                    "speaker": f"SPEAKER {speaker_id}",
+                }
+            )
+
+        if speaker_mode == "fixed_2":
+            target = int(num_speakers or 2)
+            segments = self._collapse_to_n_speakers(segments, target)
+        elif max_speakers:
+            segments = self._collapse_to_n_speakers(segments, int(max_speakers))
+
+        return sorted(segments, key=lambda x: x["start"])
+
+    def _init_backend(self) -> None:
+        if self.backend == "wespeaker":
+            self._init_wespeaker()
+        else:
+            self._init_senko()
 
     def _diarize_senko(
         self,
@@ -219,19 +277,17 @@ class SpeakerDiarizationService:
                     n_merged,
                 )
 
-            # Если запрашивали 2+ спикеров, а merged дал одного — берём raw_segments (до слияния пауз),
-            # чтобы не терять границы спикеров из кластеризации.
+            centroids = (diarization_result or {}).get("speaker_centroids") or {}
+            vad_segments_raw = (diarization_result or {}).get("vad") or []
+
             target_speakers = (
                 int(num_speakers or 2)
                 if speaker_mode == "fixed_2"
                 else (int(max_speakers or 0) or 999)
             )
-            use_raw = (
-                target_speakers >= 2
-                and (merged_speakers or 0) < target_speakers
-                and (raw_speakers or 0) >= target_speakers
-                and len(raw_segments_senko) > 0
-            )
+            use_raw = (raw_speakers or 0) >= target_speakers and len(
+                raw_segments_senko
+            ) > 0
             segments_source = raw_segments_senko if use_raw else merged_segments
             if use_raw:
                 self.logger.info(
@@ -239,6 +295,68 @@ class SpeakerDiarizationService:
                     raw_speakers,
                     merged_speakers,
                 )
+
+            refine_enabled = getattr(self.config, "DIARIZATION_REFINE_ENABLED", False)
+            if (
+                refine_enabled
+                and centroids
+                and len(segments_source) > 0
+                and tmp_path
+                and os.path.exists(tmp_path)
+            ):
+                if self._is_unbalanced(segments_source, threshold=2.5):
+                    self.logger.info(
+                        "Unbalanced speakers detected, trying fine-grained re-clustering..."
+                    )
+                    try:
+                        reclustered = self._full_fine_recluster(
+                            tmp_path, vad_segments_raw, target_speakers
+                        )
+                        if reclustered and self._is_more_balanced(
+                            reclustered, segments_source
+                        ):
+                            self.logger.info(
+                                "Re-clustering accepted: %d segments (improved balance)",
+                                len(reclustered),
+                            )
+                            segments_source = reclustered
+                            centroids = {}
+                        elif reclustered:
+                            self.logger.info(
+                                "Re-clustering produced %d segments but not better, using refinement",
+                                len(reclustered),
+                            )
+                    except Exception as e:
+                        self.logger.warn("Fine-grained re-clustering failed: %s", e)
+                    try:
+                        reclustered = self._full_fine_recluster(
+                            tmp_path, vad_segments_raw, target_speakers
+                        )
+                        if reclustered and not self._is_unbalanced(
+                            reclustered, threshold=2.5
+                        ):
+                            self.logger.info(
+                                "Re-clustering OK: %d segments (balanced)",
+                                len(reclustered),
+                            )
+                            segments_source = reclustered
+                            centroids = {}
+                        else:
+                            self.logger.info(
+                                "Re-clustering still unbalanced, falling back to refinement"
+                            )
+                    except Exception as e:
+                        self.logger.warn("Fine-grained re-clustering failed: %s", e)
+
+                if centroids and len(segments_source) > 0:
+                    try:
+                        segments_source = self._refine_speaker_boundaries(
+                            segments_source, centroids, tmp_path, vad_segments_raw
+                        )
+                    except Exception as e:
+                        self.logger.warn(
+                            "Refinement failed, using base segments: %s", e
+                        )
         finally:
             if tmp_path and not already_prepared and os.path.exists(tmp_path):
                 try:
@@ -329,6 +447,457 @@ class SpeakerDiarizationService:
                         os.remove(p)
                     except Exception:
                         pass
+
+    def _refine_speaker_boundaries(
+        self,
+        segments: List[Dict[str, Any]],
+        centroids: Dict[str, np.ndarray],
+        wav_path: str,
+        vad_segments: List[Tuple[float, float]],
+    ) -> List[Dict[str, Any]]:
+        refine_threshold = float(
+            getattr(self.config, "DIARIZATION_REFINE_THRESHOLD_SEC", 2.5)
+        )
+        window_sec = float(getattr(self.config, "DIARIZATION_REFINE_WINDOW_SEC", 0.75))
+        shift_sec = float(getattr(self.config, "DIARIZATION_REFINE_SHIFT_SEC", 0.25))
+        min_subseg = float(
+            getattr(self.config, "DIARIZATION_REFINE_MIN_SUBSEG_SEC", 0.4)
+        )
+
+        long_segments = [
+            s for s in segments if (s["end"] - s["start"]) > refine_threshold
+        ]
+        if not long_segments or len(centroids) < 2:
+            return segments
+
+        try:
+            import torchaudio
+        except ImportError:
+            self.logger.warn("Refinement: torchaudio not available, skipping")
+            return segments
+
+        centroid_labels = sorted(centroids.keys())
+        centroid_matrix = np.stack([centroids[k] for k in centroid_labels])
+
+        device = next(self.senko_diarizer.embeddings_model.parameters()).device
+        model = self.senko_diarizer.embeddings_model
+
+        waveform, sr = torchaudio.load(wav_path)
+        if sr != 16000:
+            waveform = torchaudio.functional.resample(waveform, sr, 16000)
+            sr = 16000
+        waveform = waveform.squeeze(0)
+        if waveform.dtype != torch.float32:
+            waveform = waveform.float()
+
+        vad_boundaries: List[float] = []
+        for vs, ve in vad_segments:
+            if vs > 0.01:
+                vad_boundaries.append(vs)
+            vad_boundaries.append(ve)
+        vad_boundaries.sort()
+
+        window_samples = int(window_sec * sr)
+        shift_samples = int(shift_sec * sr)
+
+        all_windows: List[Tuple[int, int, int]] = []
+        for seg_idx, seg in enumerate(segments):
+            duration = seg["end"] - seg["start"]
+            if duration <= refine_threshold:
+                continue
+            start_sample = int(seg["start"] * sr)
+            end_sample = int(seg["end"] * sr)
+            pos = start_sample
+            while pos + 400 < end_sample:
+                win_end = min(pos + window_samples, end_sample)
+                all_windows.append((seg_idx, pos, win_end))
+                pos += shift_samples
+
+        if not all_windows:
+            return segments
+
+        embeddings_map: Dict[int, List[np.ndarray]] = {}
+        positions_map: Dict[int, List[Tuple[float, float]]] = {}
+
+        BATCH_SIZE = 64
+        for batch_start in range(0, len(all_windows), BATCH_SIZE):
+            batch = all_windows[batch_start : batch_start + BATCH_SIZE]
+            feature_tensors = []
+            batch_info: List[Tuple[int, Tuple[float, float]]] = []
+
+            for seg_idx, pos, win_end in batch:
+                audio_chunk = waveform[pos:win_end]
+                if audio_chunk.size(0) < 400:
+                    continue
+
+                fbank = torchaudio.compliance.kaldi.fbank(
+                    audio_chunk.unsqueeze(0),
+                    num_mel_bins=80,
+                    frame_length=25,
+                    frame_shift=10,
+                    sample_frequency=sr,
+                )
+                if fbank.size(0) == 0:
+                    continue
+                if fbank.size(0) > 1:
+                    fbank = fbank - fbank.mean(dim=0, keepdim=True)
+                else:
+                    continue
+                feature_tensors.append(fbank)
+                batch_info.append((seg_idx, (pos / sr, win_end / sr)))
+
+            if not feature_tensors:
+                continue
+
+            max_len = max(t.size(0) for t in feature_tensors)
+            padded = []
+            for t in feature_tensors:
+                pad_amt = max_len - t.size(0)
+                if pad_amt > 0:
+                    t = torch.nn.functional.pad(
+                        t.unsqueeze(0), (0, 0, 0, pad_amt), "constant", 0.0
+                    )
+                else:
+                    t = t.unsqueeze(0)
+                padded.append(t)
+            batch_tensor = torch.cat(padded, 0).to(device)
+
+            with torch.no_grad():
+                batch_embs = model(batch_tensor).cpu().numpy()
+
+            for i, (seg_idx, position) in enumerate(batch_info):
+                embeddings_map.setdefault(seg_idx, []).append(batch_embs[i])
+                positions_map.setdefault(seg_idx, []).append(position)
+
+        refined: List[Dict[str, Any]] = []
+        refined_count = 0
+        new_boundaries_total = 0
+
+        for seg_idx, seg in enumerate(segments):
+            duration = seg["end"] - seg["start"]
+            if duration <= refine_threshold:
+                refined.append(seg)
+                continue
+
+            embs = embeddings_map.get(seg_idx)
+            positions = positions_map.get(seg_idx)
+            if not embs or len(embs) < 3:
+                refined.append(seg)
+                continue
+
+            emb_matrix = np.stack(embs)
+            sims = cosine_similarity(emb_matrix, centroid_matrix)
+            labels = np.argmax(sims, axis=1)
+
+            try:
+                from scipy.signal import medfilt
+
+                kernel = min(5, len(labels))
+                if kernel % 2 == 0:
+                    kernel -= 1
+                if kernel >= 3 and kernel <= len(labels):
+                    labels = medfilt(labels, kernel_size=kernel)
+            except ImportError:
+                pass
+
+            changes: List[Tuple[float, int]] = []
+            for i in range(1, len(labels)):
+                if labels[i] != labels[i - 1]:
+                    change_t = (positions[i - 1][1] + positions[i][0]) / 2
+                    changes.append((change_t, int(labels[i])))
+
+            if not changes:
+                refined.append(seg)
+                continue
+
+            sub_segs: List[Dict[str, Any]] = []
+            prev_time = seg["start"]
+            prev_label = int(labels[0])
+
+            for change_t, new_label in changes:
+                if change_t - prev_time < min_subseg:
+                    continue
+                sub_segs.append(
+                    {
+                        "start": round(prev_time, 3),
+                        "end": round(change_t, 3),
+                        "speaker": centroid_labels[prev_label],
+                    }
+                )
+                prev_time = change_t
+                prev_label = new_label
+
+            if seg["end"] - prev_time >= min_subseg:
+                sub_segs.append(
+                    {
+                        "start": round(prev_time, 3),
+                        "end": round(seg["end"], 3),
+                        "speaker": centroid_labels[prev_label],
+                    }
+                )
+            else:
+                if sub_segs:
+                    sub_segs[-1]["end"] = round(seg["end"], 3)
+
+            if len(sub_segs) >= 2:
+                merged_sub: List[Dict[str, Any]] = [sub_segs[0]]
+                for ss in sub_segs[1:]:
+                    if (
+                        merged_sub[-1]["speaker"] == ss["speaker"]
+                        and ss["start"] - merged_sub[-1]["end"] < 0.05
+                    ):
+                        merged_sub[-1]["end"] = ss["end"]
+                    else:
+                        merged_sub.append(ss)
+                sub_segs = merged_sub
+
+            if len(sub_segs) < 2:
+                refined.append(seg)
+                continue
+
+            new_boundaries_total += len(sub_segs) - 1
+            refined_count += 1
+            refined.extend(sub_segs)
+
+        if refined_count > 0:
+            self.logger.info(
+                "Refinement: %d long segments split, %d new speaker boundaries detected",
+                refined_count,
+                new_boundaries_total,
+            )
+        return sorted(refined, key=lambda x: x["start"])
+
+    def _is_unbalanced(
+        self, segments: List[Dict[str, Any]], threshold: float = 3.0
+    ) -> bool:
+        if not segments:
+            return False
+        speaker_times: Dict[str, float] = {}
+        for s in segments:
+            sp = str(s.get("speaker", ""))
+            speaker_times[sp] = speaker_times.get(sp, 0) + (s["end"] - s["start"])
+        times = sorted(speaker_times.values(), reverse=True)
+        if len(times) < 2 or times[1] < 0.01:
+            return True
+        return (times[0] / times[1]) > threshold
+
+    def _is_more_balanced(
+        self,
+        new_segments: List[Dict[str, Any]],
+        old_segments: List[Dict[str, Any]],
+    ) -> bool:
+        if not new_segments or not old_segments:
+            return False
+
+        def _ratio(segs: List[Dict[str, Any]]) -> float:
+            speaker_times: Dict[str, float] = {}
+            for s in segs:
+                sp = str(s.get("speaker", ""))
+                speaker_times[sp] = speaker_times.get(sp, 0) + (s["end"] - s["start"])
+            times = sorted(speaker_times.values(), reverse=True)
+            if len(times) < 2 or times[1] < 0.01:
+                return 999.0
+            return times[0] / times[1]
+
+        new_ratio = _ratio(new_segments)
+        old_ratio = _ratio(old_segments)
+        min_segs = min(
+            len(set(s.get("speaker", "") for s in new_segments)),
+            len(set(s.get("speaker", "") for s in old_segments)),
+        )
+        return new_ratio < old_ratio * 0.85 and min_segs >= 2
+
+    def _full_fine_recluster(
+        self,
+        wav_path: str,
+        vad_segments: List[Tuple[float, float]],
+        num_speakers: int,
+    ) -> Optional[List[Dict[str, Any]]]:
+        try:
+            import torchaudio
+            from sklearn.cluster import SpectralClustering
+            from sklearn.preprocessing import normalize
+            from scipy.signal import medfilt
+        except ImportError:
+            return None
+
+        waveform, sr = torchaudio.load(wav_path)
+        if sr != 16000:
+            waveform = torchaudio.functional.resample(waveform, sr, 16000)
+            sr = 16000
+        waveform = waveform.squeeze(0)
+        if waveform.dtype != torch.float32:
+            waveform = waveform.float()
+
+        device = next(self.senko_diarizer.embeddings_model.parameters()).device
+        model = self.senko_diarizer.embeddings_model
+
+        window_sec = 0.75
+        shift_sec = 0.25
+        window_samples = int(window_sec * sr)
+        shift_samples = int(shift_sec * sr)
+
+        BATCH_SIZE = 64
+        all_embeddings: List[np.ndarray] = []
+        all_positions: List[Tuple[float, float, int]] = []
+        batch_fbank: List[torch.Tensor] = []
+        batch_info: List[Tuple[float, float, int]] = []
+
+        for vad_idx, (vad_start, vad_end) in enumerate(vad_segments):
+            start_sample = int(vad_start * sr)
+            end_sample = int(vad_end * sr)
+            pos = start_sample
+            while pos + 400 < end_sample:
+                win_end = min(pos + window_samples, end_sample)
+                audio_chunk = waveform[pos:win_end]
+                if audio_chunk.size(0) < 400:
+                    pos += shift_samples
+                    continue
+
+                fbank = torchaudio.compliance.kaldi.fbank(
+                    audio_chunk.unsqueeze(0),
+                    num_mel_bins=80,
+                    frame_length=25,
+                    frame_shift=10,
+                    sample_frequency=sr,
+                )
+                if fbank.size(0) < 2:
+                    pos += shift_samples
+                    continue
+                fbank = fbank - fbank.mean(dim=0, keepdim=True)
+
+                batch_fbank.append(fbank)
+                batch_info.append((pos / sr, win_end / sr, vad_idx))
+
+                if len(batch_fbank) >= BATCH_SIZE:
+                    self._flush_embedding_batch(
+                        batch_fbank,
+                        batch_info,
+                        model,
+                        device,
+                        all_embeddings,
+                        all_positions,
+                    )
+                    batch_fbank = []
+                    batch_info = []
+
+                pos += shift_samples
+
+        if batch_fbank:
+            self._flush_embedding_batch(
+                batch_fbank,
+                batch_info,
+                model,
+                device,
+                all_embeddings,
+                all_positions,
+            )
+
+        if len(all_embeddings) < 20:
+            return None
+
+        emb_matrix = np.stack(all_embeddings)
+        n_speakers = min(num_speakers, len(set(range(num_speakers))))
+
+        clustering = SpectralClustering(
+            n_clusters=n_speakers,
+            affinity="cosine",
+            random_state=42,
+            assign_labels="kmeans",
+        )
+        labels = clustering.fit_predict(emb_matrix)
+
+        kernel = min(7, len(labels))
+        if kernel % 2 == 0:
+            kernel -= 1
+        if kernel >= 3:
+            labels = medfilt(labels, kernel_size=kernel)
+
+        segments: List[Dict[str, Any]] = []
+        current_label = int(labels[0])
+        seg_start = all_positions[0][0]
+        seg_end = all_positions[0][1]
+        current_vad = all_positions[0][2]
+
+        for i in range(1, len(labels)):
+            pos_start, pos_end, vad_idx = all_positions[i]
+            label = int(labels[i])
+
+            if vad_idx != current_vad or label != current_label:
+                if seg_end - seg_start >= 0.4:
+                    segments.append(
+                        {
+                            "start": round(seg_start, 3),
+                            "end": round(seg_end, 3),
+                            "speaker": f"SPEAKER_{current_label + 1:02d}",
+                        }
+                    )
+                seg_start = pos_start
+                current_label = label
+                current_vad = vad_idx
+
+            seg_end = pos_end
+
+        if seg_end - seg_start >= 0.4:
+            segments.append(
+                {
+                    "start": round(seg_start, 3),
+                    "end": round(seg_end, 3),
+                    "speaker": f"SPEAKER_{current_label + 1:02d}",
+                }
+            )
+
+        if len(segments) >= 2:
+            merged: List[Dict[str, Any]] = [segments[0]]
+            for s in segments[1:]:
+                if (
+                    merged[-1]["speaker"] == s["speaker"]
+                    and s["start"] - merged[-1]["end"] < 0.05
+                ):
+                    merged[-1]["end"] = s["end"]
+                else:
+                    merged.append(s)
+            segments = merged
+
+        speaker_times: Dict[str, float] = {}
+        for s in segments:
+            sp = s["speaker"]
+            speaker_times[sp] = speaker_times.get(sp, 0) + (s["end"] - s["start"])
+        sorted_spks = sorted(speaker_times.items(), key=lambda x: x[1], reverse=True)
+        label_map = {
+            old: f"SPEAKER_{i + 1:02d}" for i, (old, _) in enumerate(sorted_spks)
+        }
+        for s in segments:
+            s["speaker"] = label_map[s["speaker"]]
+
+        return segments
+
+    @staticmethod
+    def _flush_embedding_batch(
+        batch_fbank: List[torch.Tensor],
+        batch_info: List[Tuple[float, float, int]],
+        model: torch.nn.Module,
+        device: torch.device,
+        out_embeddings: List[np.ndarray],
+        out_positions: List[Tuple[float, float, int]],
+    ) -> None:
+        max_len = max(t.size(0) for t in batch_fbank)
+        padded = []
+        for t in batch_fbank:
+            pad_amt = max_len - t.size(0)
+            if pad_amt > 0:
+                t = torch.nn.functional.pad(
+                    t.unsqueeze(0), (0, 0, 0, pad_amt), "constant", 0.0
+                )
+            else:
+                t = t.unsqueeze(0)
+            padded.append(t)
+        batch_tensor = torch.cat(padded, 0).to(device)
+        with torch.no_grad():
+            embs = model(batch_tensor).cpu().numpy()
+        for i, info in enumerate(batch_info):
+            out_embeddings.append(embs[i])
+            out_positions.append(info)
 
     def assign_speakers_to_asr_segments(
         self,
@@ -746,6 +1315,16 @@ class SpeakerDiarizationService:
             vad_min_speech_ms,
             merge_gap_sec,
             min_segment_sec,
+        )
+
+    def _init_wespeaker(self) -> None:
+        from services.wespeaker_diarization import WeSpeakerDiarizationService
+
+        self.wespeaker_service = WeSpeakerDiarizationService(self.config)
+        self.logger.info(
+            "Инициализирован WeSpeaker backend (model=%s, clustering=%s)",
+            getattr(self.config, "WESPEAKER_MODEL", "english"),
+            getattr(self.config, "WESPEAKER_CLUSTERING", "agglomerative"),
         )
 
     def _init_senko(self) -> None:
