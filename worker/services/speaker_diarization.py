@@ -118,19 +118,19 @@ class SpeakerDiarizationService:
 
     PROFILES = {
         "accuracy_cpu": {
-            "x86_64": ["pyannote_audio", "senko", "wespeaker", "pyannote_rs"],
-            "arm64": ["pyannote_audio", "senko", "wespeaker", "pyannote_rs"],
-            "gpu": ["pyannote_audio", "senko", "wespeaker", "pyannote_rs"],
+            "x86_64": ["senko", "wespeaker", "pyannote_rs"],
+            "arm64": ["senko", "wespeaker", "pyannote_rs"],
+            "gpu": ["senko", "wespeaker", "pyannote_rs"],
         },
         "balanced_cpu": {
-            "x86_64": ["senko", "pyannote_audio", "wespeaker", "pyannote_rs"],
-            "arm64": ["senko", "pyannote_audio", "wespeaker", "pyannote_rs"],
-            "gpu": ["senko", "pyannote_audio", "wespeaker", "pyannote_rs"],
+            "x86_64": ["senko", "wespeaker", "pyannote_rs"],
+            "arm64": ["senko", "wespeaker", "pyannote_rs"],
+            "gpu": ["senko", "wespeaker", "pyannote_rs"],
         },
         "fast_cpu": {
             "x86_64": ["pyannote_rs", "senko", "wespeaker"],
             "arm64": ["senko", "pyannote_rs", "wespeaker"],
-            "gpu": ["pyannote_rs", "senko", "pyannote_audio", "wespeaker"],
+            "gpu": ["pyannote_rs", "senko", "wespeaker"],
         },
     }
 

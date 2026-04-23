@@ -1,5 +1,6 @@
 import asyncio
 import os
+import re
 import tempfile
 import threading
 import time
@@ -14,6 +15,7 @@ from pydub import AudioSegment
 from silero_vad import load_silero_vad, get_speech_timestamps
 import gc
 from services.punctuation_restorer import PunctuationRestorer
+from services.asr_lexicon_normalizer import AsrLexiconNormalizer
 
 
 class AudioTranscriberGigaAM:
@@ -54,7 +56,7 @@ class AudioTranscriberGigaAM:
 
         self.sample_rate = 16000
 
-        # Параметры сегментации
+        # Базовые параметры сегментации
         self.min_silence_len = int(config.MIN_SILENCE_LEN)
         self.min_segment_len = 500
         telephony_min_ms = int(getattr(config, "ASR_TELEPHONY_MIN_SEGMENT_MS", 300))
@@ -64,6 +66,7 @@ class AudioTranscriberGigaAM:
         self.silence_thresh = int(config.SILENCE_THRESH)
         self.max_segment_len = int(config.MAX_SEGMENT_LEN)
         self.vad_merge_gap_ms = int(getattr(config, "VAD_MERGE_GAP_MS", 500))
+        self.chunk_overlap_ms = int(getattr(config, "ASR_CHUNK_OVERLAP_MS", 0))
         if preprocessing == "telephony":
             telephony_min_silence_ms = int(
                 getattr(config, "ASR_TELEPHONY_MIN_SILENCE_MS", 350)
@@ -84,6 +87,10 @@ class AudioTranscriberGigaAM:
                     )
                 else:
                     self.max_segment_len = telephony_max_segment_ms
+            self.chunk_overlap_ms = max(
+                self.chunk_overlap_ms,
+                int(getattr(config, "ASR_TELEPHONY_CHUNK_OVERLAP_MS", 250)),
+            )
         self.max_retries = 3  # Максимальное количество попыток ресегментации
         self.max_concurrent_tasks = max(1, int(config.CONCURRENT_TASKS))
         limits = getattr(config, "compute_runtime_limits", lambda: {})()
@@ -94,12 +101,16 @@ class AudioTranscriberGigaAM:
             self.asr_segment_parallelism = 1
         if preprocessing == "telephony":
             self.logger.info(
-                "Telephony ASR tuning: min_segment=%dms, min_silence=%dms, merge_gap=%dms, max_segment=%dms",
+                "Telephony ASR tuning: min_segment=%dms, min_silence=%dms, merge_gap=%dms, max_segment=%dms, overlap=%dms",
                 self.min_segment_len,
                 self.min_silence_len,
                 self.vad_merge_gap_ms,
                 self.max_segment_len,
+                self.chunk_overlap_ms,
             )
+        self.auto_tune_segmentation = bool(
+            getattr(config, "ASR_SEGMENTATION_AUTO_TUNE", True)
+        )
         # Lock для VAD — TorchScript VAD не thread-safe (internal state corruption)
         self._vad_lock = threading.Lock()
 
@@ -113,6 +124,7 @@ class AudioTranscriberGigaAM:
             getattr(config, "USE_PUNCTUATION_RESTORATION", True) and not self.is_e2e
         )
         self.punctuation_restorer = None
+        self.lexicon_normalizer = None
         if self.use_punctuation_restoration:
             try:
                 self.punctuation_restorer = PunctuationRestorer(config)
@@ -122,6 +134,8 @@ class AudioTranscriberGigaAM:
                     f"Не удалось инициализировать сервис пунктуации: {e}. "
                     "Пунктуация будет восстанавливаться базовыми правилами."
                 )
+        if getattr(config, "ASR_LEXICON_NORMALIZATION_ENABLED", True):
+            self.lexicon_normalizer = AsrLexiconNormalizer(config)
 
     @staticmethod
     def _configure_warnings():
@@ -178,9 +192,14 @@ class AudioTranscriberGigaAM:
             raise Exception(f"Ошибка конвертации FFmpeg: {error_msg}")
 
     def _merge_neighbor_chunks(
-        self, chunks: List[Tuple[int, int]]
+        self,
+        chunks: List[Tuple[int, int]],
+        merge_gap_ms: int | None = None,
+        max_segment_len: int | None = None,
     ) -> List[Tuple[int, int]]:
         """Склеивает соседние короткие сегменты, уменьшая число вызовов модели."""
+        merge_gap_ms = int(merge_gap_ms or self.vad_merge_gap_ms)
+        max_segment_len = int(max_segment_len or self.max_segment_len)
         if not chunks:
             return []
 
@@ -190,7 +209,7 @@ class AudioTranscriberGigaAM:
         for next_start, next_end in chunks[1:]:
             gap = next_start - current_end
             merged_len = next_end - current_start
-            if gap <= self.vad_merge_gap_ms and merged_len <= self.max_segment_len:
+            if gap <= merge_gap_ms and merged_len <= max_segment_len:
                 current_end = next_end
                 continue
 
@@ -200,36 +219,227 @@ class AudioTranscriberGigaAM:
         merged.append((current_start, current_end))
         return merged
 
-    def _pydub_split_audio(self, audio: AudioSegment) -> List[Tuple[int, int]]:
+    def _split_chunk_preserving_short_tail(
+        self,
+        start_ms: int,
+        end_ms: int,
+        max_segment_len: int | None = None,
+        min_segment_len: int | None = None,
+    ) -> List[Tuple[int, int]]:
+        """Делит длинный chunk без слишком короткого хвоста в конце."""
+        max_segment_len = int(max_segment_len or self.max_segment_len)
+        min_segment_len = int(min_segment_len or self.min_segment_len)
+        if end_ms <= start_ms:
+            return []
+        if max_segment_len <= 0 or (end_ms - start_ms) <= max_segment_len:
+            return [(start_ms, end_ms)]
+
+        chunks: List[Tuple[int, int]] = []
+        current = start_ms
+        while current < end_ms:
+            remaining = end_ms - current
+            if remaining <= max_segment_len:
+                chunks.append((current, end_ms))
+                break
+
+            chunk_end = current + max_segment_len
+            tail = end_ms - chunk_end
+            if 0 < tail < min_segment_len:
+                chunks.append((current, end_ms))
+                break
+
+            chunks.append((current, chunk_end))
+            current = chunk_end
+
+        return chunks
+
+    def _build_segmentation_params(
+        self,
+        audio_duration_ms: int,
+        segmentation_hints: Optional[dict] = None,
+    ) -> dict:
+        params = {
+            "min_silence_len": int(self.min_silence_len),
+            "min_segment_len": int(self.min_segment_len),
+            "silence_thresh": int(self.silence_thresh),
+            "max_segment_len": int(self.max_segment_len),
+            "vad_merge_gap_ms": int(self.vad_merge_gap_ms),
+            "chunk_overlap_ms": int(self.chunk_overlap_ms),
+        }
+        if not self.auto_tune_segmentation:
+            return params
+
+        hints = segmentation_hints or {}
+        turn_profile = dict(hints.get("turn_profile") or {})
+        preprocessing = (
+            str(
+                hints.get("preprocessing_profile")
+                or getattr(self.config, "PREPROCESSING_PROFILE", "minimal")
+            )
+            .strip()
+            .lower()
+        )
+        p25_turn = float(turn_profile.get("p25_turn_sec", 0.0) or 0.0)
+        short_ratio = float(turn_profile.get("short_turn_ratio", 0.0) or 0.0)
+        turns_per_min = float(turn_profile.get("turns_per_min", 0.0) or 0.0)
+        median_turn = float(turn_profile.get("median_turn_sec", 0.0) or 0.0)
+
+        if preprocessing == "telephony":
+            if (
+                short_ratio >= 0.35
+                or turns_per_min >= 12.0
+                or p25_turn <= 1.4
+                or (median_turn > 0.0 and median_turn <= 3.2)
+            ):
+                params["min_silence_len"] = min(params["min_silence_len"], 260)
+                params["vad_merge_gap_ms"] = min(params["vad_merge_gap_ms"], 140)
+                params["max_segment_len"] = min(params["max_segment_len"], 5200)
+                params["chunk_overlap_ms"] = max(params["chunk_overlap_ms"], 220)
+            elif turns_per_min >= 9.0 or p25_turn <= 1.8:
+                params["min_silence_len"] = min(params["min_silence_len"], 320)
+                params["vad_merge_gap_ms"] = min(params["vad_merge_gap_ms"], 180)
+                params["max_segment_len"] = min(params["max_segment_len"], 6200)
+                params["chunk_overlap_ms"] = max(params["chunk_overlap_ms"], 180)
+            else:
+                params["min_silence_len"] = min(params["min_silence_len"], 380)
+                params["vad_merge_gap_ms"] = min(params["vad_merge_gap_ms"], 220)
+                params["max_segment_len"] = min(params["max_segment_len"], 7200)
+                params["chunk_overlap_ms"] = max(params["chunk_overlap_ms"], 120)
+
+            if audio_duration_ms >= 300000 and turns_per_min < 10.0:
+                params["max_segment_len"] = min(
+                    7500, max(5800, params["max_segment_len"])
+                )
+            if self.asr_segment_parallelism <= 2:
+                params["max_segment_len"] = min(
+                    8000, max(6500, params["max_segment_len"])
+                )
+
+        self.logger.info(
+            "ASR auto-tune: min_segment=%dms, min_silence=%dms, merge_gap=%dms, max_segment=%dms, overlap=%dms",
+            params["min_segment_len"],
+            params["min_silence_len"],
+            params["vad_merge_gap_ms"],
+            params["max_segment_len"],
+            params["chunk_overlap_ms"],
+        )
+        return params
+
+    @staticmethod
+    def _normalize_text_for_overlap(text: str) -> List[str]:
+        normalized = (text or "").strip().lower().replace("ё", "е")
+        normalized = re.sub(r"[^\w\s]", " ", normalized, flags=re.UNICODE)
+        normalized = re.sub(r"\s+", " ", normalized).strip()
+        return normalized.split() if normalized else []
+
+    def _trim_text_overlap(self, previous_text: str, current_text: str) -> str:
+        current_text = (current_text or "").strip()
+        if not previous_text or not current_text:
+            return current_text
+
+        prev_tokens = self._normalize_text_for_overlap(previous_text)
+        curr_tokens = self._normalize_text_for_overlap(current_text)
+        if not prev_tokens or not curr_tokens:
+            return current_text
+
+        max_overlap = min(len(prev_tokens), len(curr_tokens), 10)
+        overlap = 0
+        for size in range(max_overlap, 0, -1):
+            if prev_tokens[-size:] == curr_tokens[:size]:
+                overlap = size
+                break
+
+        if overlap <= 0:
+            return current_text
+
+        raw_tokens = current_text.split()
+        if overlap >= len(raw_tokens):
+            return ""
+        return " ".join(raw_tokens[overlap:]).strip()
+
+    def _expand_chunk_with_overlap(
+        self,
+        start_ms: int,
+        end_ms: int,
+        total_ms: int,
+        chunk_overlap_ms: int | None = None,
+        max_segment_len: int | None = None,
+    ) -> Tuple[int, int]:
+        overlap = max(0, int(chunk_overlap_ms or self.chunk_overlap_ms))
+        if overlap <= 0:
+            return start_ms, end_ms
+        duration_ms = max(0, end_ms - start_ms)
+        overlap_threshold_ms = max(
+            4000,
+            int((max_segment_len or self.max_segment_len) * 0.85)
+            if (max_segment_len or self.max_segment_len) > 0
+            else 4000,
+        )
+        if duration_ms < overlap_threshold_ms:
+            return start_ms, end_ms
+        return max(0, start_ms - overlap), min(total_ms, end_ms + overlap)
+
+    def _pydub_split_audio(
+        self,
+        audio: AudioSegment,
+        segmentation_params: Optional[dict] = None,
+    ) -> List[Tuple[int, int]]:
         """Fallback сегментация через pydub silence detection (без VAD)"""
+        params = segmentation_params or {}
+        min_silence_len = int(params.get("min_silence_len", self.min_silence_len))
+        silence_thresh = int(params.get("silence_thresh", self.silence_thresh))
+        max_segment_len = int(params.get("max_segment_len", self.max_segment_len))
+        min_segment_len = int(params.get("min_segment_len", self.min_segment_len))
+        vad_merge_gap_ms = int(params.get("vad_merge_gap_ms", self.vad_merge_gap_ms))
         chunks = []
         try:
             nonsilent = audio.detect_nonsilent(
-                min_silence_len=self.min_silence_len,
-                silence_thresh=self.silence_thresh,
+                min_silence_len=min_silence_len,
+                silence_thresh=silence_thresh,
             )
             for start_ms, end_ms in nonsilent:
-                current = start_ms
-                while current < end_ms:
-                    chunk_end = min(current + self.max_segment_len, end_ms)
-                    chunks.append((current, chunk_end))
-                    current = chunk_end
+                chunks.extend(
+                    self._split_chunk_preserving_short_tail(
+                        start_ms,
+                        end_ms,
+                        max_segment_len=max_segment_len,
+                        min_segment_len=min_segment_len,
+                    )
+                )
         except Exception as e:
             self.logger.warn(f"Pydub silence detection failed: {e}, using full audio")
             total_ms = len(audio)
-            chunks = [
-                (i, min(i + self.max_segment_len, total_ms))
-                for i in range(0, total_ms, self.max_segment_len)
-            ]
-        return self._merge_neighbor_chunks(chunks) if chunks else []
+            chunks = self._split_chunk_preserving_short_tail(
+                0,
+                total_ms,
+                max_segment_len=max_segment_len,
+                min_segment_len=min_segment_len,
+            )
+        return (
+            self._merge_neighbor_chunks(
+                chunks,
+                merge_gap_ms=vad_merge_gap_ms,
+                max_segment_len=max_segment_len,
+            )
+            if chunks
+            else []
+        )
 
     def _safe_split_audio(
-        self, audio: AudioSegment, threshold: float = 0.5
+        self,
+        audio: AudioSegment,
+        threshold: float = 0.5,
+        segmentation_params: Optional[dict] = None,
     ) -> List[Tuple[int, int]]:
         """Разбивка аудио с использованием Silero VAD для максимальной точности"""
+        params = segmentation_params or {}
+        min_segment_len = int(params.get("min_segment_len", self.min_segment_len))
+        min_silence_len = int(params.get("min_silence_len", self.min_silence_len))
+        max_segment_len = int(params.get("max_segment_len", self.max_segment_len))
+        vad_merge_gap_ms = int(params.get("vad_merge_gap_ms", self.vad_merge_gap_ms))
         # Fallback на pydub если VAD модель не загружена
         if self.vad_model is None:
-            return self._pydub_split_audio(audio)
+            return self._pydub_split_audio(audio, segmentation_params=params)
 
         chunks = []
 
@@ -250,8 +460,8 @@ class AudioTranscriberGigaAM:
                 self.vad_model,
                 threshold=threshold,
                 sampling_rate=self.sample_rate,
-                min_speech_duration_ms=self.min_segment_len,
-                min_silence_duration_ms=self.min_silence_len,
+                min_speech_duration_ms=min_segment_len,
+                min_silence_duration_ms=min_silence_len,
                 window_size_samples=512,
             )
 
@@ -261,15 +471,26 @@ class AudioTranscriberGigaAM:
             end_ms = int(ts["end"] / self.sample_rate * 1000)
 
             # Проверяем, если кусок слишком длинный для GigaAM - попытаемся разбить
-            current = start_ms
-            while current < end_ms:
-                chunk_end = min(current + self.max_segment_len, end_ms)
-                chunks.append((current, chunk_end))
-                current = chunk_end
+            chunks.extend(
+                self._split_chunk_preserving_short_tail(
+                    start_ms,
+                    end_ms,
+                    max_segment_len=max_segment_len,
+                    min_segment_len=min_segment_len,
+                )
+            )
 
-        return self._merge_neighbor_chunks(chunks)
+        return self._merge_neighbor_chunks(
+            chunks,
+            merge_gap_ms=vad_merge_gap_ms,
+            max_segment_len=max_segment_len,
+        )
 
-    async def _adaptive_split_audio(self, audio: AudioSegment) -> List[Tuple[int, int]]:
+    async def _adaptive_split_audio(
+        self,
+        audio: AudioSegment,
+        segmentation_params: Optional[dict] = None,
+    ) -> List[Tuple[int, int]]:
         """Сегментация с регулировкой чувствительности (threshold) VAD"""
         loop = asyncio.get_event_loop()
         vad_threshold = 0.5  # Оптимальный порог для VAD по умолчанию
@@ -278,7 +499,11 @@ class AudioTranscriberGigaAM:
         while retries < self.max_retries:
             try:
                 chunks = await loop.run_in_executor(
-                    None, self._safe_split_audio, audio, vad_threshold
+                    None,
+                    self._safe_split_audio,
+                    audio,
+                    vad_threshold,
+                    segmentation_params,
                 )
 
                 # Если VAD ничего не нашел (возможно тихая речь), уменьшаем порог
@@ -289,10 +514,17 @@ class AudioTranscriberGigaAM:
                             "VAD не нашел речь, разбиваем равномерно по длине."
                         )
                         total_ms = len(audio)
-                        return [
-                            (i, min(i + self.max_segment_len, total_ms))
-                            for i in range(0, total_ms, self.max_segment_len)
-                        ]
+                        params = segmentation_params or {}
+                        return self._split_chunk_preserving_short_tail(
+                            0,
+                            total_ms,
+                            max_segment_len=int(
+                                params.get("max_segment_len", self.max_segment_len)
+                            ),
+                            min_segment_len=int(
+                                params.get("min_segment_len", self.min_segment_len)
+                            ),
+                        )
                     raise ValueError("Не удалось найти речевые отрезки")
 
                 self.logger.debug(
@@ -309,31 +541,45 @@ class AudioTranscriberGigaAM:
                     # Fallback: равномерная разбивка без VAD (совместимость Silero VAD с torch 2.8 и т.п.)
                     self.logger.warn("Переход на равномерную сегментацию без VAD.")
                     total_ms = len(audio)
-                    return [
-                        (i, min(i + self.max_segment_len, total_ms))
-                        for i in range(0, total_ms, self.max_segment_len)
-                    ]
+                    params = segmentation_params or {}
+                    return self._split_chunk_preserving_short_tail(
+                        0,
+                        total_ms,
+                        max_segment_len=int(
+                            params.get("max_segment_len", self.max_segment_len)
+                        ),
+                        min_segment_len=int(
+                            params.get("min_segment_len", self.min_segment_len)
+                        ),
+                    )
                 vad_threshold -= 0.15
                 retries += 1
 
         raise RuntimeError(f"Не удалось разбить аудио после {self.max_retries} попыток")
 
-    async def _transcribe_segment(self, float_tensor: torch.Tensor) -> str:
+    async def _transcribe_segment(
+        self,
+        float_tensor: torch.Tensor,
+        min_segment_len: int | None = None,
+        max_segment_len: int | None = None,
+    ) -> str:
         """Транскрипция сегмента напрямую из тензора памяти, минуя файлы"""
         try:
+            min_segment_len = int(min_segment_len or self.min_segment_len)
+            max_segment_len = int(max_segment_len or self.max_segment_len)
             num_samples = float_tensor.shape[-1]
             duration_ms = num_samples / self.sample_rate * 1000
 
             # Проверка длины (только если лимит установлен)
-            if self.max_segment_len > 0:
-                max_samples = self.sample_rate * self.max_segment_len / 1000
+            if max_segment_len > 0:
+                max_samples = self.sample_rate * max_segment_len / 1000
                 if num_samples > max_samples:
                     self.logger.warn(
                         f"Сегмент ({num_samples / self.sample_rate:.2f}с) превышает "
-                        f"рекомендуемый лимит ({self.max_segment_len / 1000}с), продолжаем обработку"
+                        f"рекомендуемый лимит ({max_segment_len / 1000}с), продолжаем обработку"
                     )
             # Проверка минимальной длины
-            if duration_ms < self.min_segment_len:
+            if duration_ms < min_segment_len:
                 self.logger.warn(f"Слишком короткий сегмент: {duration_ms}ms")
                 return ""
 
@@ -369,7 +615,12 @@ class AudioTranscriberGigaAM:
             return ""
 
     async def _process_segment(
-        self, segment: AudioSegment, segment_num: int, total_segments: int
+        self,
+        segment: AudioSegment,
+        segment_num: int,
+        total_segments: int,
+        min_segment_len: int | None = None,
+        max_segment_len: int | None = None,
     ) -> str:
         """Обработка одного сегмента из памяти без сохранения на диск"""
         start_time = time.monotonic()
@@ -387,7 +638,11 @@ class AudioTranscriberGigaAM:
 
             samples = samples / (1 << (8 * segment.sample_width - 1))
 
-            text = await self._transcribe_segment(samples)
+            text = await self._transcribe_segment(
+                samples,
+                min_segment_len=min_segment_len,
+                max_segment_len=max_segment_len,
+            )
             del samples
 
             processing_time = round(time.monotonic() - start_time, 2)
@@ -411,6 +666,7 @@ class AudioTranscriberGigaAM:
         punctuation_mode: str = "basic",
         progress_callback: Optional[Callable[[int, int], Awaitable[None]]] = None,
         preloaded_audio: Optional[AudioSegment] = None,
+        segmentation_hints: Optional[dict] = None,
     ) -> dict:
         """Основной метод транскрибации с детальным логированием"""
         device = "GPU" if torch.cuda.is_available() else "CPU"
@@ -442,12 +698,20 @@ class AudioTranscriberGigaAM:
 
             # Адаптивная сегментация
             self.logger.info("Начало сегментации аудио...")
-            chunks = await self._adaptive_split_audio(audio)
+            segmentation_params = self._build_segmentation_params(
+                audio_duration_ms=len(audio),
+                segmentation_hints=segmentation_hints,
+            )
+            chunks = await self._adaptive_split_audio(
+                audio,
+                segmentation_params=segmentation_params,
+            )
             self.logger.info(f"Успешно разбито на {len(chunks)} сегментов")
 
             # Семафор для ограничения параллельных задач
             semaphore = asyncio.Semaphore(self.asr_segment_parallelism)
             total_chunks = len(chunks)
+            total_audio_ms = len(audio)
             progress_lock = asyncio.Lock()
             completed = [0]  # mutable for closure
 
@@ -458,8 +722,41 @@ class AudioTranscriberGigaAM:
 
             async def process_with_semaphore(start: int, end: int, i: int):
                 async with semaphore:
-                    segment = audio[start:end]
-                    out = await self._process_segment(segment, i, total_chunks)
+                    slice_start, slice_end = self._expand_chunk_with_overlap(
+                        start,
+                        end,
+                        total_audio_ms,
+                        chunk_overlap_ms=int(
+                            segmentation_params.get(
+                                "chunk_overlap_ms",
+                                self.chunk_overlap_ms,
+                            )
+                        ),
+                        max_segment_len=int(
+                            segmentation_params.get(
+                                "max_segment_len",
+                                self.max_segment_len,
+                            )
+                        ),
+                    )
+                    segment = audio[slice_start:slice_end]
+                    out = await self._process_segment(
+                        segment,
+                        i,
+                        total_chunks,
+                        min_segment_len=int(
+                            segmentation_params.get(
+                                "min_segment_len",
+                                self.min_segment_len,
+                            )
+                        ),
+                        max_segment_len=int(
+                            segmentation_params.get(
+                                "max_segment_len",
+                                self.max_segment_len,
+                            )
+                        ),
+                    )
                     if progress_callback:
                         async with progress_lock:
                             completed[0] += 1
@@ -477,8 +774,12 @@ class AudioTranscriberGigaAM:
             # Сборка финального текста
             asr_segments = []
             text_parts = []
+            previous_text = ""
             for idx, (start, end) in enumerate(chunks):
                 seg_text = (texts[idx] or "").strip()
+                seg_text = self._trim_text_overlap(previous_text, seg_text)
+                if self.lexicon_normalizer is not None:
+                    seg_text = self.lexicon_normalizer.normalize_text(seg_text)
                 if not seg_text:
                     continue
                 text_parts.append(seg_text)
@@ -489,6 +790,7 @@ class AudioTranscriberGigaAM:
                         "text": seg_text,
                     }
                 )
+                previous_text = seg_text
 
             raw_text = self.segment_delimiter.join(text_parts).strip()
             full_text = raw_text
@@ -520,6 +822,9 @@ class AudioTranscriberGigaAM:
                     # Продолжаем с исходным текстом
             elif punctuation_mode == "none":
                 self.logger.debug("Восстановление пунктуации отключено")
+
+            if self.lexicon_normalizer is not None:
+                full_text = self.lexicon_normalizer.normalize_text(full_text)
 
             duration_seconds = round(
                 len(audio) / 1000.0, 2
@@ -553,6 +858,7 @@ class AudioTranscriberGigaAM:
         punctuation_mode: str = "basic",
         progress_callback: Optional[Callable[[int, int], Awaitable[None]]] = None,
         preloaded_audio: Optional[AudioSegment] = None,
+        segmentation_hints: Optional[dict] = None,
     ) -> dict:
         """
         Транскрибация по заранее заданным временным сегментам (в секундах).
@@ -590,6 +896,11 @@ class AudioTranscriberGigaAM:
                     )
 
             total_duration_seconds = round(len(audio) / 1000.0, 2)
+            total_audio_ms = len(audio)
+            segmentation_params = self._build_segmentation_params(
+                audio_duration_ms=total_audio_ms,
+                segmentation_hints=segmentation_hints,
+            )
             sorted_segments = sorted(time_segments, key=lambda x: x.get("start", 0.0))
             total_segments = len(sorted_segments)
 
@@ -607,16 +918,64 @@ class AudioTranscriberGigaAM:
                         return None
 
                     chunk_texts = []
-                    cur = start_ms
-                    while cur < end_ms:
-                        sub_end = min(cur + self.max_segment_len, end_ms)
-                        segment = audio[cur:sub_end]
-                        text = await self._process_segment(
-                            segment, idx + 1, total_segments
+                    previous_text = ""
+                    for sub_start, sub_end in self._split_chunk_preserving_short_tail(
+                        start_ms,
+                        end_ms,
+                        max_segment_len=int(
+                            segmentation_params.get(
+                                "max_segment_len",
+                                self.max_segment_len,
+                            )
+                        ),
+                        min_segment_len=int(
+                            segmentation_params.get(
+                                "min_segment_len",
+                                self.min_segment_len,
+                            )
+                        ),
+                    ):
+                        slice_start, slice_end = self._expand_chunk_with_overlap(
+                            sub_start,
+                            sub_end,
+                            total_audio_ms,
+                            chunk_overlap_ms=int(
+                                segmentation_params.get(
+                                    "chunk_overlap_ms",
+                                    self.chunk_overlap_ms,
+                                )
+                            ),
+                            max_segment_len=int(
+                                segmentation_params.get(
+                                    "max_segment_len",
+                                    self.max_segment_len,
+                                )
+                            ),
                         )
+                        segment = audio[slice_start:slice_end]
+                        text = await self._process_segment(
+                            segment,
+                            idx + 1,
+                            total_segments,
+                            min_segment_len=int(
+                                segmentation_params.get(
+                                    "min_segment_len",
+                                    self.min_segment_len,
+                                )
+                            ),
+                            max_segment_len=int(
+                                segmentation_params.get(
+                                    "max_segment_len",
+                                    self.max_segment_len,
+                                )
+                            ),
+                        )
+                        text = self._trim_text_overlap(previous_text, text)
+                        if self.lexicon_normalizer is not None:
+                            text = self.lexicon_normalizer.normalize_text(text)
                         if text:
                             chunk_texts.append(text.strip())
-                        cur = sub_end
+                            previous_text = text.strip()
 
                     turn_raw = self.segment_delimiter.join(chunk_texts).strip()
                     if not turn_raw:
@@ -640,6 +999,9 @@ class AudioTranscriberGigaAM:
                             self.logger.warn(
                                 f"Ошибка пунктуации на сегменте [{start_sec:.2f}-{end_sec:.2f}]: {e}"
                             )
+
+                    if self.lexicon_normalizer is not None:
+                        turn_text = self.lexicon_normalizer.normalize_text(turn_text)
 
                     async with progress_lock:
                         completed[0] += 1

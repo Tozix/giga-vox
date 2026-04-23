@@ -759,6 +759,10 @@ async def execute_transcription(
                                 progress_callback, duration_seconds, 35.0, 90.0
                             ),
                             preloaded_audio=preloaded_audio,
+                            segmentation_hints={
+                                "turn_profile": turn_profile,
+                                "preprocessing_profile": preprocessing_profile,
+                            },
                         )
                         asr_time = tock("asr")
                         logger.info(f"Stage 'asr': {asr_time:.2f}s")
@@ -825,6 +829,10 @@ async def execute_transcription(
                                     progress_callback, duration_seconds, 35.0, 90.0
                                 ),
                                 preloaded_audio=preloaded_audio,
+                                segmentation_hints={
+                                    "turn_profile": turn_profile,
+                                    "preprocessing_profile": preprocessing_profile,
+                                },
                             )
                             asr_time = tock("asr")
                             logger.info(f"Stage 'asr': {asr_time:.2f}s")
@@ -880,6 +888,10 @@ async def execute_transcription(
                                 progress_callback, duration_seconds, 35.0, 90.0
                             ),
                             preloaded_audio=preloaded_audio,
+                            segmentation_hints={
+                                "turn_profile": turn_profile,
+                                "preprocessing_profile": preprocessing_profile,
+                            },
                         )
                         asr_time = tock("asr")
                         logger.info(f"Stage 'asr': {asr_time:.2f}s")

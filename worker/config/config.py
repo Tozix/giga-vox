@@ -92,6 +92,9 @@ class Config:
     ASR_SEGMENT_PARALLELISM = int(_asr_seg_par) if _asr_seg_par else -1
     DIARIZATION_MAX_PARALLEL = int(os.getenv("DIARIZATION_MAX_PARALLEL", "0"))
     USE_VAD_ONNX = str_to_bool(os.getenv("USE_VAD_ONNX", "True"))
+    ASR_SEGMENTATION_AUTO_TUNE = str_to_bool(
+        os.getenv("ASR_SEGMENTATION_AUTO_TUNE", "True")
+    )
     VAD_MERGE_GAP_MS = int(os.getenv("VAD_MERGE_GAP_MS", "500"))
     # TORCH_NUM_THREADS: 0 = auto-budget. При MAX_CONCURRENT_JOBS>1 значение
     # трактуется как целевой CPU-budget на одну задачу, а общий process-wide
@@ -104,6 +107,9 @@ class Config:
         os.getenv("USE_PUNCTUATION_RESTORATION", "True")
     )
     USE_ML_PUNCTUATION = str_to_bool(os.getenv("USE_ML_PUNCTUATION", "False"))
+    ASR_LEXICON_NORMALIZATION_ENABLED = str_to_bool(
+        os.getenv("ASR_LEXICON_NORMALIZATION_ENABLED", "True")
+    )
     LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")
 
     # Speaker diarization (senko)
@@ -176,6 +182,12 @@ class Config:
     # ASR: ограничение длины чанка в режиме телефонии (мс).
     ASR_TELEPHONY_MAX_SEGMENT_MS = int(
         os.getenv("ASR_TELEPHONY_MAX_SEGMENT_MS", "7000")
+    )
+    # ASR: overlap между соседними чанками в общем режиме (мс).
+    ASR_CHUNK_OVERLAP_MS = int(os.getenv("ASR_CHUNK_OVERLAP_MS", "0"))
+    # ASR: overlap между соседними чанками в режиме телефонии (мс).
+    ASR_TELEPHONY_CHUNK_OVERLAP_MS = int(
+        os.getenv("ASR_TELEPHONY_CHUNK_OVERLAP_MS", "250")
     )
     # Refinement: уточнение границ спикеров через sliding window embeddings.
     DIARIZATION_REFINE_ENABLED = str_to_bool(
@@ -258,7 +270,7 @@ class Config:
         "DIARIZATION_AUTO_ORDER_CPU", "senko,pyannote_rs,wespeaker"
     )
     DIARIZATION_AUTO_ORDER_GPU = os.getenv(
-        "DIARIZATION_AUTO_ORDER_GPU", "senko,pyannote_audio,pyannote_rs,wespeaker"
+        "DIARIZATION_AUTO_ORDER_GPU", "senko,wespeaker,pyannote_rs"
     )
     DIARIZATION_AUTO_ORDER_ARM64 = os.getenv(
         "DIARIZATION_AUTO_ORDER_ARM64", "senko,wespeaker,pyannote_rs"

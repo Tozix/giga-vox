@@ -144,16 +144,15 @@ def run_preflight_check(config: Config) -> Dict[str, Any]:
     results["profile"] = profile
     results["backend"] = backend
 
-    if profile in ("accuracy_cpu", "balanced_cpu"):
-        if not pyannote_audio_installed:
-            results["warnings"].append(
-                f"Профиль={profile} рекомендует pyannote_audio, но пакет не установлен. "
-                "Установите: pip install -r requirements-pyannote.txt"
-            )
-        if pyannote_audio_installed and not hf_token and not local_model:
-            results["warnings"].append(
-                f"Профиль={profile} требует HF токен или локальную модель для pyannote_audio"
-            )
+    if (
+        backend == "pyannote_audio"
+        and pyannote_audio_installed
+        and not hf_token
+        and not local_model
+    ):
+        results["warnings"].append(
+            "DIARIZATION_BACKEND=pyannote_audio требует HF токен или локальную модель"
+        )
 
     logger.info("Preflight: arch=%s, backends=%s", arch, results["backends"])
     for w in results["warnings"]:

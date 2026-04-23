@@ -34,6 +34,7 @@ class SpeakerRoleLabeler:
     ]
 
     OPERATOR_SCRIPT_PATTERNS = [
+        r"(?:я\s+представлюсь)",
         r"(?:позвольте\s+уточнить)",
         r"(?:могу\s+ли\s+я\s+уточнить)",
         r"(?:уточните\s+пожалуйста)",
@@ -148,7 +149,7 @@ class SpeakerRoleLabeler:
             return assigned_segments
         if len(assigned_segments) < 2:
             return assigned_segments
-        return self._split_callcenter_opening(assigned_segments)
+        return self._split_callcenter_mixed_turns(assigned_segments)
 
     @staticmethod
     def _split_text_into_sentence_chunks(text: str) -> List[str]:
@@ -182,39 +183,75 @@ class SpeakerRoleLabeler:
                 return sid
         return None
 
-    def _split_callcenter_opening(
+    def _has_operator_cue(self, text: str) -> bool:
+        if not text:
+            return False
+        return bool(
+            self._op_greeting_re.search(text)
+            or self._op_script_re.search(text)
+            or self._op_closing_re.search(text)
+        )
+
+    def _estimate_operator_scores(
         self,
         assigned_segments: List[Dict[str, Any]],
-    ) -> List[Dict[str, Any]]:
-        first = assigned_segments[0]
-        start = float(first.get("start", 0.0))
-        end = float(first.get("end", 0.0))
-        if start > 8.0 or end <= start:
-            return assigned_segments
+    ) -> Dict[int, float]:
+        texts: Dict[int, List[str]] = {}
+        for seg in assigned_segments:
+            sid = int(seg.get("speaker_id", 1))
+            texts.setdefault(sid, []).append(str(seg.get("text", "")))
+        return {
+            sid: self._compute_lexical_score(" ".join(chunks), "operator")
+            for sid, chunks in texts.items()
+        }
 
-        text = str(first.get("text", "")).strip()
+    def _split_single_mixed_turn(
+        self,
+        segments: List[Dict[str, Any]],
+        idx: int,
+        operator_scores: Dict[int, float],
+    ) -> List[Dict[str, Any]]:
+        seg = segments[idx]
+        start = float(seg.get("start", 0.0))
+        end = float(seg.get("end", 0.0))
+        if end <= start:
+            return [seg]
+
+        text = str(seg.get("text", "")).strip()
         chunks = self._split_text_into_sentence_chunks(text)
         if len(chunks) < 2:
-            return assigned_segments
+            return [seg]
 
         first_chunk = chunks[0]
-        rest_chunks = chunks[1:]
-        rest_text = " ".join(rest_chunks).strip()
+        rest_text = " ".join(chunks[1:]).strip()
         if not rest_text:
-            return assigned_segments
-
+            return [seg]
         if not self._is_short_opening_client_chunk(first_chunk):
-            return assigned_segments
-        if not bool(self._op_greeting_re.search(rest_text)):
-            return assigned_segments
+            return [seg]
+        if not self._has_operator_cue(rest_text):
+            return [seg]
 
-        current_speaker_id = int(first.get("speaker_id", 1))
+        current_speaker_id = int(seg.get("speaker_id", 1))
         other_speaker_id = self._find_neighbor_speaker_id(
-            assigned_segments,
+            segments[idx:],
             current_speaker_id,
         )
         if other_speaker_id is None:
-            return assigned_segments
+            other_speaker_id = self._find_neighbor_speaker_id(
+                list(reversed(segments[: idx + 1])),
+                current_speaker_id,
+            )
+        if other_speaker_id is None:
+            return [seg]
+
+        current_score = operator_scores.get(current_speaker_id, 0.0)
+        other_score = operator_scores.get(other_speaker_id, 0.0)
+        if current_score >= other_score:
+            client_sid = other_speaker_id
+            operator_sid = current_speaker_id
+        else:
+            client_sid = current_speaker_id
+            operator_sid = other_speaker_id
 
         total_duration = end - start
         first_words = max(1, len(first_chunk.split()))
@@ -225,33 +262,47 @@ class SpeakerRoleLabeler:
         split_duration = max(0.25, min(1.2, split_duration))
         split_point = min(end - 0.4, start + split_duration)
         if split_point <= start or split_point >= end:
-            return assigned_segments
+            return [seg]
 
         self.logger.info(
-            "Callcenter opening correction: split first segment %.3f-%.3f into speakers %d -> %d",
+            "Callcenter mixed-turn correction: split %.3f-%.3f into client=%d operator=%d",
             start,
             end,
-            other_speaker_id,
-            current_speaker_id,
+            client_sid,
+            operator_sid,
         )
 
-        corrected = [
+        return [
             {
                 "start": round(start, 3),
                 "end": round(split_point, 3),
                 "text": first_chunk,
-                "speaker_id": other_speaker_id,
-                "speaker": f"SPEAKER {other_speaker_id}",
+                "speaker_id": client_sid,
+                "speaker": f"SPEAKER {client_sid}",
             },
             {
                 "start": round(split_point, 3),
                 "end": round(end, 3),
                 "text": rest_text,
-                "speaker_id": current_speaker_id,
-                "speaker": f"SPEAKER {current_speaker_id}",
+                "speaker_id": operator_sid,
+                "speaker": f"SPEAKER {operator_sid}",
             },
         ]
-        corrected.extend(assigned_segments[1:])
+
+    def _split_callcenter_mixed_turns(
+        self,
+        assigned_segments: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        operator_scores = self._estimate_operator_scores(assigned_segments)
+        corrected: List[Dict[str, Any]] = []
+        for idx in range(len(assigned_segments)):
+            corrected.extend(
+                self._split_single_mixed_turn(
+                    assigned_segments,
+                    idx,
+                    operator_scores,
+                )
+            )
         return corrected
 
     def _compute_speaker_stats(
