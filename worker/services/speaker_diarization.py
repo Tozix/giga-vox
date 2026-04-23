@@ -1487,7 +1487,17 @@ class SpeakerDiarizationService:
 
     def _init_backend(self) -> None:
         if self.backend == "auto":
-            self.logger.info("Auto-режим: включена ленивая инициализация backend-ов")
+            profile = self._get_diarization_profile()
+            if profile in ("accuracy_cpu", "balanced_cpu"):
+                self.logger.info(
+                    "Auto-режим: предзагрузка primary backend=senko для profile=%s",
+                    profile,
+                )
+                self._init_backend_service("senko")
+            else:
+                self.logger.info(
+                    "Auto-режим: включена ленивая инициализация backend-ов"
+                )
             return
         self._init_backend_service(self.backend)
 
@@ -3258,7 +3268,9 @@ class SpeakerDiarizationService:
         if device == "auto" and not torch.cuda.is_available():
             device = "cpu"
         vad_param = "silero"
-        warmup_param = not is_arm64
+        warmup_param = (
+            bool(getattr(self.config, "SENKO_WARMUP", False)) and not is_arm64
+        )
         senko_ver = "?"
         try:
             # Monkey-patch silero_vad чтобы senko использовал ONNX вместо сломанного TorchScript

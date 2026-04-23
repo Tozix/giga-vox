@@ -193,6 +193,7 @@ class Config:
     DIARIZATION_REFINE_ENABLED = str_to_bool(
         os.getenv("DIARIZATION_REFINE_ENABLED", "true")
     )
+    SENKO_WARMUP = str_to_bool(os.getenv("SENKO_WARMUP", "False"))
     # Refinement: минимальная длина сегмента (сек) для запуска refinement.
     DIARIZATION_REFINE_THRESHOLD_SEC = float(
         os.getenv("DIARIZATION_REFINE_THRESHOLD_SEC", "2.5")
