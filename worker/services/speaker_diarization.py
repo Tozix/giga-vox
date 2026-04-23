@@ -2954,21 +2954,16 @@ class SpeakerDiarizationService:
         raw_text: str,
         normalized_text: str,
     ) -> Dict[str, Any]:
+        merged_segments = self._merge_consecutive_assigned_segments(assigned_segments)
         speaker_lines: List[str] = []
         speaker_ts_lines: List[str] = []
-        prev_speaker: Optional[str] = None
-        for seg in assigned_segments:
+        for seg in merged_segments:
             speaker = seg.get("speaker", "SPEAKER 1")
             text = seg.get("text") or ""
-            if speaker == prev_speaker and speaker_lines:
-                speaker_lines[-1] = speaker_lines[-1] + " " + text
-                speaker_ts_lines[-1] = speaker_ts_lines[-1] + " " + text
-            else:
-                speaker_lines.append(f"{speaker}: {text}")
-                speaker_ts_lines.append(
-                    f"[{self._fmt_ts(seg['start'])} - {self._fmt_ts(seg['end'])}] {speaker}: {text}"
-                )
-            prev_speaker = speaker
+            speaker_lines.append(f"{speaker}: {text}")
+            speaker_ts_lines.append(
+                f"[{self._fmt_ts(seg['start'])} - {self._fmt_ts(seg['end'])}] {speaker}: {text}"
+            )
 
         return {
             "raw_text": raw_text or "",
@@ -2976,12 +2971,14 @@ class SpeakerDiarizationService:
             "speaker_text": "\n".join(speaker_lines).strip(),
             "speaker_text_with_timestamps": "\n".join(speaker_ts_lines).strip(),
             "segments": assigned_segments,
+            "merged_segments": merged_segments,
             "variants": {
                 "raw": raw_text or "",
                 "normalized": normalized_text or "",
                 "speaker_plain": "\n".join(speaker_lines).strip(),
                 "speaker_timestamps": "\n".join(speaker_ts_lines).strip(),
                 "segments_json": assigned_segments,
+                "segments_merged_json": merged_segments,
             },
         }
 
@@ -3009,6 +3006,38 @@ class SpeakerDiarizationService:
         return f"{mins:02d}:{secs:02d}.{ms:03d}"
 
     @staticmethod
+    def _merge_consecutive_assigned_segments(
+        assigned_segments: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        if not assigned_segments:
+            return []
+
+        merged: List[Dict[str, Any]] = []
+        for seg in assigned_segments:
+            text = str(seg.get("text") or "").strip()
+            if not text:
+                continue
+
+            current = {
+                "start": round(float(seg.get("start", 0.0)), 3),
+                "end": round(float(seg.get("end", 0.0)), 3),
+                "text": text,
+                "speaker_id": int(seg.get("speaker_id", 1)),
+                "speaker": str(
+                    seg.get("speaker", f"SPEAKER {int(seg.get('speaker_id', 1))}")
+                ),
+            }
+            if merged and merged[-1]["speaker_id"] == current["speaker_id"]:
+                merged[-1]["end"] = current["end"]
+                merged[-1]["text"] = (
+                    merged[-1]["text"] + " " + current["text"]
+                ).strip()
+            else:
+                merged.append(current)
+
+        return merged
+
+    @staticmethod
     def build_output_variants_fallback(
         asr_segments: List[Dict[str, Any]],
         raw_text: str,
@@ -3029,33 +3058,32 @@ class SpeakerDiarizationService:
                     "speaker": "SPEAKER 1",
                 }
             )
+        merged_segments = (
+            SpeakerDiarizationService._merge_consecutive_assigned_segments(assigned)
+        )
         speaker_lines: List[str] = []
         speaker_ts_lines: List[str] = []
-        prev_speaker: Optional[str] = None
-        for seg in assigned:
+        for seg in merged_segments:
             sp = seg["speaker"]
             text = seg.get("text") or ""
-            if sp == prev_speaker and speaker_lines:
-                speaker_lines[-1] = speaker_lines[-1] + " " + text
-                speaker_ts_lines[-1] = speaker_ts_lines[-1] + " " + text
-            else:
-                speaker_lines.append(f"{sp}: {text}")
-                speaker_ts_lines.append(
-                    f"[{SpeakerDiarizationService._fmt_ts(seg['start'])} - {SpeakerDiarizationService._fmt_ts(seg['end'])}] {sp}: {text}"
-                )
-            prev_speaker = sp
+            speaker_lines.append(f"{sp}: {text}")
+            speaker_ts_lines.append(
+                f"[{SpeakerDiarizationService._fmt_ts(seg['start'])} - {SpeakerDiarizationService._fmt_ts(seg['end'])}] {sp}: {text}"
+            )
         return {
             "raw_text": raw_text or "",
             "normalized_text": normalized_text or "",
             "speaker_text": "\n".join(speaker_lines).strip(),
             "speaker_text_with_timestamps": "\n".join(speaker_ts_lines).strip(),
             "segments": assigned,
+            "merged_segments": merged_segments,
             "variants": {
                 "raw": raw_text or "",
                 "normalized": normalized_text or "",
                 "speaker_plain": "\n".join(speaker_lines).strip(),
                 "speaker_timestamps": "\n".join(speaker_ts_lines).strip(),
                 "segments_json": assigned,
+                "segments_merged_json": merged_segments,
             },
         }
 

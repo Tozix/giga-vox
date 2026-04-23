@@ -1036,6 +1036,7 @@ async def execute_transcription(
                 "speaker_text_with_timestamps", ""
             ),
             "segments": output_variants.get("segments", []),
+            "merged_segments": output_variants.get("merged_segments", []),
             "variants": output_variants.get("variants", {}),
             "diarization": {
                 "enabled": diarization_enabled,

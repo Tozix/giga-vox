@@ -358,7 +358,11 @@ class Config:
 
         asr_par = Config.ASR_SEGMENT_PARALLELISM
         if asr_par <= 0:
-            asr_par = 1 if max_jobs > 1 else max(1, min(cpu_budget, 4))
+            if max_jobs > 1:
+                asr_par = 1
+            else:
+                preferred_asr_parallelism = 6 if cpu_budget >= 8 else 4
+                asr_par = max(1, min(cpu_budget, preferred_asr_parallelism))
 
         configured_diar_par = int(Config.DIARIZATION_MAX_PARALLEL)
         if configured_diar_par > 0:

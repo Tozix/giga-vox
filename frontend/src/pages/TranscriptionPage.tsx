@@ -82,6 +82,15 @@ interface DiarizationResultProps {
   onCopy: () => void;
 }
 
+function getDisplayedDiarizationSegments(task: TaskResponse): DiarizationSegment[] {
+  const extended = task.extendedResult;
+  if (!extended) return [];
+  if (extended.merged_segments && extended.merged_segments.length > 0) {
+    return extended.merged_segments;
+  }
+  return extended.segments || [];
+}
+
 const DiarizationResult = ({
   segments,
   speakerText,
@@ -342,8 +351,7 @@ export const TranscriptionPage = () => {
 
   const handleCopyText = async (task: TaskResponse, taskId: string) => {
     const extended = task?.extendedResult;
-    const hasSegments =
-      extended && extended.segments && extended.segments.length > 0;
+    const hasSegments = getDisplayedDiarizationSegments(task).length > 0;
     const hasDiarization =
       extended?.diarization?.enabled &&
       hasSegments &&
@@ -767,8 +775,8 @@ export const TranscriptionPage = () => {
 
           {tasks.map((task, index) => {
             const extended = task.extendedResult;
-            const hasSegments =
-              extended && extended.segments && extended.segments.length > 0;
+            const displayedSegments = getDisplayedDiarizationSegments(task);
+            const hasSegments = displayedSegments.length > 0;
             const hasDiarization =
               extended?.diarization?.enabled &&
               hasSegments &&
@@ -858,7 +866,7 @@ export const TranscriptionPage = () => {
                       <span className="text-gray-400 font-medium">
                         {
                           new Set(
-                            (extended.segments ?? []).map(
+                            displayedSegments.map(
                               (s: any) => s.speaker,
                             ),
                           ).size
@@ -868,8 +876,7 @@ export const TranscriptionPage = () => {
                     <span>
                       Сегментов:{" "}
                       <span className="text-gray-400 font-medium">
-                        {extended.diarization.assigned_segments_count ||
-                          (extended.segments ?? []).length}
+                        {displayedSegments.length}
                       </span>
                     </span>
                     {extended.diarization.mode && (
@@ -910,7 +917,7 @@ export const TranscriptionPage = () => {
                 {/* Diarization result — segmented view */}
                 {hasDiarization && extended && (
                   <DiarizationResult
-                    segments={extended.segments}
+                    segments={displayedSegments}
                     speakerText={
                       extended.speaker_text_with_timestamps ||
                       extended.speaker_text

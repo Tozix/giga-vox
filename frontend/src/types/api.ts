@@ -177,6 +177,7 @@ export interface ExtendedResult {
   speaker_text: string
   speaker_text_with_timestamps: string
   segments: DiarizationSegment[]
+  merged_segments?: DiarizationSegment[]
   diarization: {
     enabled: boolean
     backend: string | null
