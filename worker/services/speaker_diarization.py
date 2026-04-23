@@ -31,6 +31,10 @@ def _load_audio_pydub(audio_path: str) -> AudioSegment:
 def _module_is_available(module_name: str) -> bool:
     try:
         return importlib.util.find_spec(module_name) is not None
+    except ModuleNotFoundError:
+        return False
+    except ImportError:
+        return False
     except ValueError:
         return module_name in sys.modules
 

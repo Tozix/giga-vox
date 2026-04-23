@@ -911,6 +911,12 @@ async def execute_transcription(
                         )
                     )
             except Exception as diarization_error:
+                diarization_time = tock("diarization")
+                logger.warn(
+                    "Stage 'diarization' failed after %.2fs: %s",
+                    diarization_time,
+                    diarization_error,
+                )
                 diarization_fallback_reason = f"ошибка диаризации={diarization_error!s}"
                 logger.warn(f"Diarization fallback: {diarization_fallback_reason}")
                 pipeline_mode = "asr_first"
