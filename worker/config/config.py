@@ -155,6 +155,28 @@ class Config:
     DIARIZATION_ASSIGN_MIN_TURN_SEC = float(
         os.getenv("DIARIZATION_ASSIGN_MIN_TURN_SEC", "0.45")
     )
+    # Telephony: минимальная длительность turn-а (сек) для телефонии (ослаблено для backchannel).
+    DIARIZATION_TELEPHONY_MIN_TURN_SEC = float(
+        os.getenv("DIARIZATION_TELEPHONY_MIN_TURN_SEC", "0.30")
+    )
+    # Telephony: минимальный secondary ratio для multi-speaker split (ниже = больше split).
+    DIARIZATION_TELEPHONY_SECONDARY_RATIO = float(
+        os.getenv("DIARIZATION_TELEPHONY_SECONDARY_RATIO", "0.10")
+    )
+    # Telephony: минимальная secondary duration для multi-speaker split (сек).
+    DIARIZATION_TELEPHONY_SECONDARY_MIN_SEC = float(
+        os.getenv("DIARIZATION_TELEPHONY_SECONDARY_MIN_SEC", "0.8")
+    )
+    # ASR: минимальная длина сегмента для VAD в режиме телефонии (мс).
+    ASR_TELEPHONY_MIN_SEGMENT_MS = int(os.getenv("ASR_TELEPHONY_MIN_SEGMENT_MS", "300"))
+    # ASR: минимальная тишина для split VAD в режиме телефонии (мс).
+    ASR_TELEPHONY_MIN_SILENCE_MS = int(os.getenv("ASR_TELEPHONY_MIN_SILENCE_MS", "350"))
+    # ASR: merge gap для склейки соседних VAD-чанков в режиме телефонии (мс).
+    ASR_TELEPHONY_MERGE_GAP_MS = int(os.getenv("ASR_TELEPHONY_MERGE_GAP_MS", "200"))
+    # ASR: ограничение длины чанка в режиме телефонии (мс).
+    ASR_TELEPHONY_MAX_SEGMENT_MS = int(
+        os.getenv("ASR_TELEPHONY_MAX_SEGMENT_MS", "7000")
+    )
     # Refinement: уточнение границ спикеров через sliding window embeddings.
     DIARIZATION_REFINE_ENABLED = str_to_bool(
         os.getenv("DIARIZATION_REFINE_ENABLED", "true")
@@ -201,6 +223,18 @@ class Config:
     # Минимальная уверенность для назначения роли (ниже → unknown)
     ROLE_LABELING_MIN_CONFIDENCE = float(
         os.getenv("ROLE_LABELING_MIN_CONFIDENCE", "0.6")
+    )
+
+    # Canary rollout: процент задач (0-100), направляемых на experimental backend/profile.
+    # 0 = выключено (все задачи идут на основной профиль).
+    # Для A/B: установить DIARIZATION_CANARY_PCT=10, DIARIZATION_CANARY_PROFILE=accuracy_cpu
+    DIARIZATION_CANARY_PCT = int(os.getenv("DIARIZATION_CANARY_PCT", "0"))
+    DIARIZATION_CANARY_PROFILE = (
+        os.getenv("DIARIZATION_CANARY_PROFILE", "").strip().lower()
+    )
+    # Quality gate: минимальный score для canary backend (ниже = автоматический откат на baseline)
+    DIARIZATION_CANARY_MIN_SCORE = float(
+        os.getenv("DIARIZATION_CANARY_MIN_SCORE", "0.65")
     )
 
     # Auto router (score-based)

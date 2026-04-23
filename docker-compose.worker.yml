@@ -1,3 +1,7 @@
+# Worker (CPU, базовый образ)
+# Для quality-path (pyannote.audio): установите INSTALL_PYANNOTE_AUDIO=true
+# Для speed-tier (pyannote_rs ONNX): установите INSTALL_PYANNOTE_RS=true
+# Оба backend-а опциональны; senko+wespeaker всегда доступны.
 services:
   worker:
     build:

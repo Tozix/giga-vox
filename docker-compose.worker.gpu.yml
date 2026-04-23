@@ -8,7 +8,9 @@ services:
     environment:
       - PYTHONUNBUFFERED=1
       - DIARIZATION_BACKEND=auto
+      - DIARIZATION_PROFILE=accuracy_cpu
       - PYANNOTE_AUDIO_DEVICE=cuda
+      - PYANNOTE_AUDIO_ALLOW_CPU=false
       - NODE_ID=${GPU_NODE_ID:-worker-gpu-1}
       - NVIDIA_VISIBLE_DEVICES=all
       - NVIDIA_DRIVER_CAPABILITIES=compute,utility

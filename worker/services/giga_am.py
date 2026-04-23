@@ -56,10 +56,34 @@ class AudioTranscriberGigaAM:
 
         # Параметры сегментации
         self.min_silence_len = int(config.MIN_SILENCE_LEN)
-        self.min_segment_len = 500  # Минимальная длина сегмента
+        self.min_segment_len = 500
+        telephony_min_ms = int(getattr(config, "ASR_TELEPHONY_MIN_SEGMENT_MS", 300))
+        preprocessing = str(getattr(config, "PREPROCESSING_PROFILE", "minimal"))
+        if preprocessing == "telephony" and telephony_min_ms < self.min_segment_len:
+            self.min_segment_len = telephony_min_ms
         self.silence_thresh = int(config.SILENCE_THRESH)
         self.max_segment_len = int(config.MAX_SEGMENT_LEN)
         self.vad_merge_gap_ms = int(getattr(config, "VAD_MERGE_GAP_MS", 500))
+        if preprocessing == "telephony":
+            telephony_min_silence_ms = int(
+                getattr(config, "ASR_TELEPHONY_MIN_SILENCE_MS", 350)
+            )
+            telephony_merge_gap_ms = int(
+                getattr(config, "ASR_TELEPHONY_MERGE_GAP_MS", 200)
+            )
+            telephony_max_segment_ms = int(
+                getattr(config, "ASR_TELEPHONY_MAX_SEGMENT_MS", 7000)
+            )
+            self.min_silence_len = min(self.min_silence_len, telephony_min_silence_ms)
+            self.vad_merge_gap_ms = min(self.vad_merge_gap_ms, telephony_merge_gap_ms)
+            if telephony_max_segment_ms > 0:
+                if self.max_segment_len > 0:
+                    self.max_segment_len = min(
+                        self.max_segment_len,
+                        telephony_max_segment_ms,
+                    )
+                else:
+                    self.max_segment_len = telephony_max_segment_ms
         self.max_retries = 3  # Максимальное количество попыток ресегментации
         self.max_concurrent_tasks = max(1, int(config.CONCURRENT_TASKS))
         limits = getattr(config, "compute_runtime_limits", lambda: {})()
@@ -68,6 +92,14 @@ class AudioTranscriberGigaAM:
         )
         if self.asr_segment_parallelism <= 0:
             self.asr_segment_parallelism = 1
+        if preprocessing == "telephony":
+            self.logger.info(
+                "Telephony ASR tuning: min_segment=%dms, min_silence=%dms, merge_gap=%dms, max_segment=%dms",
+                self.min_segment_len,
+                self.min_silence_len,
+                self.vad_merge_gap_ms,
+                self.max_segment_len,
+            )
         # Lock для VAD — TorchScript VAD не thread-safe (internal state corruption)
         self._vad_lock = threading.Lock()
 

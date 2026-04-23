@@ -49,6 +49,7 @@ class PyannoteAudioDiarizationService:
         self._resolved_device = self._resolve_device()
         self._is_v4_pipeline: Optional[bool] = None
         self._last_exclusive_segments: List[Dict[str, Any]] = []
+        self._last_diagnostics: Dict[str, Any] = {}
 
     def _resolve_device(self) -> str:
         if self.device == "auto":
@@ -95,17 +96,20 @@ class PyannoteAudioDiarizationService:
         elif self.model_id.startswith("pyannote/") and not self.hf_token:
             raise RuntimeError("Для pyannote.audio требуется PYANNOTE_HF_TOKEN")
 
+        is_v4_api = self._detect_v4()
         if self.hf_token and not self.local_model_path:
-            kwargs["use_auth_token"] = self.hf_token
+            token_kwarg = "token" if is_v4_api else "use_auth_token"
+            kwargs[token_kwarg] = self.hf_token
 
         if self.cache_dir and not self.local_model_path:
             kwargs["cache_dir"] = self.cache_dir
 
         self.logger.info(
-            "Загрузка pyannote.audio pipeline: model=%s, device=%s, local=%s",
+            "Загрузка pyannote.audio pipeline: model=%s, device=%s, local=%s, v4_api=%s",
             model_source,
             self._resolved_device,
             bool(self.local_model_path),
+            is_v4_api,
         )
         self._pipeline = Pipeline.from_pretrained(model_source, **kwargs)
         self._pipeline.to(torch.device(self._resolved_device))
@@ -234,14 +238,28 @@ class PyannoteAudioDiarizationService:
         else:
             regular_segments, exclusive_segments = self._extract_segments_v3(output)
 
-        if exclusive_segments and self.use_exclusive:
+        use_exclusive = bool(exclusive_segments and self.use_exclusive)
+        timeline_choice = "exclusive" if use_exclusive else "regular"
+
+        if use_exclusive:
             self.logger.info(
-                "pyannote.audio: exclusive diarization доступна (%d сегментов), используется для ASR reconciliation",
+                "pyannote.audio: exclusive diarization (%d сегментов) выбрана для ASR reconciliation",
                 len(exclusive_segments),
             )
             self._last_exclusive_segments = exclusive_segments
         else:
             self._last_exclusive_segments = []
+
+        self._last_diagnostics = {
+            "is_v4": is_v4,
+            "regular_segments_count": len(regular_segments),
+            "exclusive_segments_count": len(exclusive_segments),
+            "timeline_choice": timeline_choice,
+            "use_exclusive_config": self.use_exclusive,
+            "model_id": self.model_id,
+            "device": self._resolved_device,
+            "local_model": bool(self.local_model_path),
+        }
 
         if not regular_segments:
             return []
@@ -252,3 +270,6 @@ class PyannoteAudioDiarizationService:
         if exclusive:
             return self._normalize_segments(exclusive)
         return []
+
+    def get_diagnostics(self) -> Dict[str, Any]:
+        return dict(self._last_diagnostics)

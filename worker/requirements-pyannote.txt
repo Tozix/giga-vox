@@ -2,10 +2,12 @@
 # Установка по необходимости:
 #   pip install -r requirements-pyannote.txt
 #
-# Для community-1 нужен pyannote.audio>=4.0 (legacy 3.1 тоже совместим).
+# pyannote.audio v4+: quality-path с community-1 (exclusive diarization)
 # PYANNOTE_HF_TOKEN обязателен для моделей pyannote/*.
 
 pyannote.audio>=4.0,<5.0
-# pyannote-rs: быстрый ONNX fallback (segmentation-3.0 + wespeaker CAM++)
+
+# pyannote-rs: speed-tier ONNX fallback (segmentation-3.0 + wespeaker CAM++)
+# НЕ эквивалент community-1 по качеству. Используется как fast fallback.
 # Установка через scripts/install_pyannote_rs.sh
 # pyannote-rs>=2.0.0

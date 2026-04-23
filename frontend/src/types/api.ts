@@ -180,12 +180,71 @@ export interface ExtendedResult {
   diarization: {
     enabled: boolean
     backend: string | null
+    selected_backend: string | null
     pipeline: string
     mode: string
     num_speakers: number | null
     max_speakers: number | null
     diarization_segments_count: number
     assigned_segments_count: number
+    turn_profile?: {
+      median_turn_sec: number
+      p25_turn_sec: number
+      short_turn_ratio: number
+      turns_per_min: number
+      avg_turn_sec: number
+    }
+    candidate_scores?: Array<{
+      backend: string
+      score: number
+      segments: number
+      time_sec: number
+      selected?: boolean
+      skipped?: boolean
+      error?: string
+    }>
+    audio_profile?: {
+      duration_sec: number
+      channels: number
+      sample_rate: number
+      telephony_like: boolean
+      speech_ratio?: number
+      short_speech_ratio?: number
+      speech_fragments_per_min?: number
+    }
+    runtime_profile?: {
+      arch: string
+      has_cuda: boolean
+      pyannote_audio_device: string
+      availability: Record<
+        string,
+        { available: boolean; reason: string }
+      >
+    }
     fallback_reason: string | null
+    profile: string | null
+    preprocessing_profile: string
+    exclusive_diarization_used: boolean
+    exclusive_segments_count: number
+    pyannote_audio_diagnostics?: {
+      is_v4: boolean
+      regular_segments_count: number
+      exclusive_segments_count: number
+      timeline_choice: string
+      use_exclusive_config: boolean
+      model_id: string
+      device: string
+      local_model: boolean
+    }
+  }
+  role_labeling?: {
+    mode: string
+    roles: Array<{
+      speaker_id: number
+      role: string
+      confidence: number
+      source: string
+      confidence_breakdown?: Record<string, unknown>
+    }>
   }
 }

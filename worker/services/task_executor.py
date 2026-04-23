@@ -255,6 +255,7 @@ def _should_use_asr_first(turn_profile: Dict[str, float]) -> bool:
 def _should_use_asr_first_for_backend(
     turn_profile: Dict[str, float],
     backend: str,
+    is_telephony: bool = False,
 ) -> bool:
     if _should_use_asr_first(turn_profile):
         return True
@@ -266,6 +267,15 @@ def _should_use_asr_first_for_backend(
 
     if backend != "senko":
         return False
+
+    if is_telephony:
+        return (
+            p25_turn < 1.35
+            or short_ratio >= 0.35
+            or turns_per_min >= 12.0
+            or (median_turn < 3.2 and short_ratio >= 0.28)
+            or (p25_turn < 1.55 and turns_per_min >= 10.0)
+        )
 
     # Для senko asr-first полезен на действительно дробных, частых диалогах.
     # Если сделать пороги слишком мягкими, умеренно-пошаговые звонки начинают
@@ -663,10 +673,12 @@ async def execute_transcription(
                 diarization_debug = diarizer.get_last_diarization_debug()
 
                 exclusive_segments = diarizer.get_last_exclusive_segments()
+                pyannote_audio_diagnostics = diarizer.get_pyannote_audio_diagnostics()
                 if exclusive_segments:
                     logger.info(
-                        "Exclusive diarization доступна: %d сегментов (используется для ASR reconciliation)",
+                        "Exclusive diarization доступна: %d сегментов (используется для ASR reconciliation, timeline=%s)",
                         len(exclusive_segments),
+                        pyannote_audio_diagnostics.get("timeline_choice", "unknown"),
                     )
                 if progress_callback:
                     await progress_callback(
@@ -704,6 +716,7 @@ async def execute_transcription(
                     selected_backend = (
                         diarization_debug.get("selected_backend") or backend
                     )
+                    is_telephony = preprocessing_profile == "telephony"
                     pipeline_turn_profile = backend_hints.get("pipeline_turn_profile")
                     turn_profile = pipeline_turn_profile or _build_turn_profile(
                         raw_diarization_segments
@@ -711,6 +724,7 @@ async def execute_transcription(
                     use_asr_then_assign = _should_use_asr_first_for_backend(
                         turn_profile,
                         str(selected_backend),
+                        is_telephony=is_telephony,
                     )
 
                     normalized_diarization_segments = (
@@ -829,29 +843,28 @@ async def execute_transcription(
                             )
                     else:
                         pipeline_mode = "diarization_first"
+                        asr_min_turn_ms = int(
+                            getattr(
+                                config,
+                                "DIARIZATION_WORKER_MIN_TURN_MS",
+                                300,
+                            )
+                        )
+                        asr_merge_gap_ms = int(
+                            getattr(
+                                config,
+                                "DIARIZATION_WORKER_MERGE_GAP_MS",
+                                400,
+                            )
+                        )
+                        if not is_telephony:
+                            asr_min_turn_ms = max(asr_min_turn_ms, 900)
+                            asr_merge_gap_ms = max(asr_merge_gap_ms, 500)
                         diarization_segments_for_asr = (
                             diarizer.normalize_segments_for_transcript(
                                 raw_diarization_segments,
-                                min_turn_ms=max(
-                                    int(
-                                        getattr(
-                                            config,
-                                            "DIARIZATION_WORKER_MIN_TURN_MS",
-                                            300,
-                                        )
-                                    ),
-                                    900,
-                                ),
-                                merge_gap_ms=max(
-                                    int(
-                                        getattr(
-                                            config,
-                                            "DIARIZATION_WORKER_MERGE_GAP_MS",
-                                            400,
-                                        )
-                                    ),
-                                    500,
-                                ),
+                                min_turn_ms=asr_min_turn_ms,
+                                merge_gap_ms=asr_merge_gap_ms,
                             )
                             or (
                                 normalized_diarization_segments
@@ -981,14 +994,27 @@ async def execute_transcription(
             )
 
         tick("result_build")
+        role_labeler = SpeakerRoleLabeler(config)
+        if assigned_segments:
+            assigned_segments = role_labeler.refine_assigned_segments(assigned_segments)
+            output_variants = diarizer.build_output_variants(
+                assigned_segments=assigned_segments,
+                raw_text=raw_text,
+                normalized_text=normalized_text,
+            )
+
         configured_backend = getattr(config, "DIARIZATION_BACKEND", "senko")
         selected_backend = diarization_debug.get("selected_backend")
         candidate_scores = diarization_debug.get("candidate_scores", [])
         diarization_profile = getattr(config, "DIARIZATION_PROFILE", "auto")
         preprocessing_profile = getattr(config, "PREPROCESSING_PROFILE", "minimal")
         role_labeling_mode = getattr(config, "ROLE_LABELING_MODE", "none")
+        pyannote_audio_diagnostics = (
+            diarizer.get_pyannote_audio_diagnostics()
+            if diarization_enabled and diarizer is not None
+            else {}
+        )
 
-        role_labeler = SpeakerRoleLabeler(config)
         role_results = role_labeler.label_roles(assigned_segments, diarization_debug)
         extended_result = {
             "raw_text": raw_text,
@@ -1026,6 +1052,9 @@ async def execute_transcription(
                 "exclusive_segments_count": len(exclusive_segments)
                 if diarization_enabled and exclusive_segments
                 else 0,
+                "pyannote_audio_diagnostics": pyannote_audio_diagnostics
+                if diarization_enabled
+                else {},
             },
             "role_labeling": {
                 "mode": role_labeling_mode,

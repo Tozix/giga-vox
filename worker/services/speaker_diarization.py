@@ -4,6 +4,7 @@ import importlib.util
 import math
 import os
 import platform
+import random
 import re
 import shutil
 import statistics
@@ -123,7 +124,7 @@ class SpeakerDiarizationService:
         },
         "balanced_cpu": {
             "x86_64": ["senko", "pyannote_audio", "wespeaker", "pyannote_rs"],
-            "arm64": ["senko", "wespeaker", "pyannote_rs"],
+            "arm64": ["senko", "pyannote_audio", "wespeaker", "pyannote_rs"],
             "gpu": ["senko", "pyannote_audio", "wespeaker", "pyannote_rs"],
         },
         "fast_cpu": {
@@ -380,6 +381,15 @@ class SpeakerDiarizationService:
                 "runtime_profile": runtime_profile,
                 "audio_profile": audio_profile,
                 "probe_selection": probe_selection,
+                "canary": {
+                    "pct": int(getattr(self.config, "DIARIZATION_CANARY_PCT", 0)),
+                    "profile": str(
+                        getattr(self.config, "DIARIZATION_CANARY_PROFILE", "")
+                    ),
+                    "min_score": float(
+                        getattr(self.config, "DIARIZATION_CANARY_MIN_SCORE", 0.65)
+                    ),
+                },
             }
         )
         return segments
@@ -397,6 +407,13 @@ class SpeakerDiarizationService:
             if selected == "pyannote_audio":
                 return self.pyannote_audio_service.get_exclusive_segments()
         return []
+
+    def get_pyannote_audio_diagnostics(self) -> Dict[str, Any]:
+        if self.pyannote_audio_service is not None and hasattr(
+            self.pyannote_audio_service, "get_diagnostics"
+        ):
+            return self.pyannote_audio_service.get_diagnostics()
+        return {}
 
     def _diarize_auto(
         self,
@@ -831,6 +848,19 @@ class SpeakerDiarizationService:
         profile_name = (
             str(getattr(self.config, "DIARIZATION_PROFILE", "auto")).strip().lower()
         )
+
+        canary_pct = int(getattr(self.config, "DIARIZATION_CANARY_PCT", 0))
+        canary_profile = (
+            str(getattr(self.config, "DIARIZATION_CANARY_PROFILE", "")).strip().lower()
+        )
+        if canary_pct > 0 and canary_profile and canary_profile in self.PROFILES:
+            if random.randint(1, 100) <= canary_pct:
+                self.logger.info(
+                    "Canary rollout: задача направлена на профиль=%s (%d%% chance)",
+                    canary_profile,
+                    canary_pct,
+                )
+                profile_name = canary_profile
 
         if profile_name in self.PROFILES:
             arch = runtime_profile.get("arch", "x86_64")
@@ -2326,6 +2356,14 @@ class SpeakerDiarizationService:
         assign_min_turn_sec = float(
             getattr(self.config, "DIARIZATION_ASSIGN_MIN_TURN_SEC", 0.45)
         )
+        is_telephony = (
+            str(getattr(self.config, "PREPROCESSING_PROFILE", "minimal")) == "telephony"
+        )
+        if is_telephony:
+            telephony_min = float(
+                getattr(self.config, "DIARIZATION_TELEPHONY_MIN_TURN_SEC", 0.30)
+            )
+            assign_min_turn_sec = min(assign_min_turn_sec, telephony_min)
         aligned_pieces = self._collapse_micro_turns_for_split(
             aligned_pieces,
             min_turn_sec=assign_min_turn_sec,
@@ -2452,9 +2490,25 @@ class SpeakerDiarizationService:
 
         secondary_duration = total_duration - max(speaker_durations.values())
         secondary_ratio = secondary_duration / max(total_duration, 1e-6)
-        # Для телефонии короткие ответы клиента часто длятся ~1.2-1.6с и
-        # не дотягивают до 15% длинного ASR-куска, хотя это реальная смена спикера.
-        if secondary_ratio < 0.15 and secondary_duration < 1.2:
+
+        is_telephony = (
+            str(getattr(self.config, "PREPROCESSING_PROFILE", "minimal")) == "telephony"
+        )
+        if is_telephony:
+            min_secondary_ratio = float(
+                getattr(self.config, "DIARIZATION_TELEPHONY_SECONDARY_RATIO", 0.10)
+            )
+            min_secondary_sec = float(
+                getattr(self.config, "DIARIZATION_TELEPHONY_SECONDARY_MIN_SEC", 0.8)
+            )
+        else:
+            min_secondary_ratio = 0.15
+            min_secondary_sec = 1.2
+
+        if (
+            secondary_ratio < min_secondary_ratio
+            and secondary_duration < min_secondary_sec
+        ):
             return False
 
         if len(text.split()) < 6:
@@ -2589,10 +2643,11 @@ class SpeakerDiarizationService:
             max(0.0, float(piece.get("end", 0.0)) - float(piece.get("start", 0.0)))
             for piece in pieces
         ]
-        if min(durations) < 0.3:
+        min_dur = min(durations)
+        if min_dur < 0.2:
             return False
 
-        if (min(durations) / total_duration) < 0.08:
+        if (min_dur / total_duration) < 0.05:
             return False
 
         return len({int(piece.get("speaker_id", 1)) for piece in pieces}) > 1

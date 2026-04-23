@@ -318,9 +318,13 @@ def main() -> None:
         _print_stage_timing(ext.get("stage_timing") or {})
 
         print(f"\n=== DIARIZATION ===")
+        print(f"  profile:         {diar.get('profile', '?')}")
+        print(f"  backend:         {diar.get('backend', '?')}")
+        print(f"  selected:        {diar.get('selected_backend', '?')}")
         print(f"  pipeline:        {diar.get('pipeline', '?')}")
         print(f"  diar_segs:       {diar.get('diarization_segments_count', 0)}")
         print(f"  assigned_segs:   {diar.get('assigned_segments_count', 0)}")
+        print(f"  exclusive:       {diar.get('exclusive_diarization_used', False)}")
 
         if segs:
             speakers = _count_unique_speakers(segs)
@@ -383,9 +387,13 @@ def main() -> None:
         _print_stage_timing(stage_timing)
 
     print(f"\n=== DIARIZATION ===")
+    print(f"  profile:         {diar.get('profile', '?')}")
+    print(f"  backend:         {diar.get('backend', '?')}")
+    print(f"  selected:        {diar.get('selected_backend', '?')}")
     print(f"  pipeline:        {diar.get('pipeline', '?')}")
     print(f"  diar_segs:       {diar.get('diarization_segments_count', 0)}")
     print(f"  assigned_segs:   {diar.get('assigned_segments_count', 0)}")
+    print(f"  exclusive:       {diar.get('exclusive_diarization_used', False)}")
     if diar.get("fallback_reason"):
         print(f"  fallback:       {diar.get('fallback_reason')[:80]}")
 

@@ -53,6 +53,7 @@ from services.task_executor import (
     execute_transcription,
     get_runtime_limits,
 )
+from services.preflight_check import run_preflight_check
 
 config = Config()
 logger = NestLogger(name="WorkerNode", level=config.LOG_LEVEL, context="WorkerNode")
@@ -526,6 +527,7 @@ def _worker_loop():
 def main():
     logger.info(f"Запуск Worker Node {NODE_ID}...")
     init_torch()
+    run_preflight_check(config)
 
     socket_thread = threading.Thread(
         target=lambda: asyncio.run(_socket_loop()), daemon=False

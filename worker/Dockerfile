@@ -21,10 +21,10 @@ ENV PATH="/opt/venv/bin:$PATH"
 COPY requirements.txt requirements-pyannote.txt ./
 COPY scripts/install_pyannote_rs.sh ./scripts/install_pyannote_rs.sh
 RUN pip install --no-cache-dir -r requirements.txt && \
-    if [ "$INSTALL_PYANNOTE_AUDIO" = "true" ]; then pip install --no-cache-dir 'pyannote.audio>=3.3,<4.0'; fi && \
+    if [ "$INSTALL_PYANNOTE_AUDIO" = "true" ]; then pip install --no-cache-dir 'pyannote.audio>=4.0,<5.0'; fi && \
     if [ "$INSTALL_PYANNOTE_RS" = "true" ]; then \
         if ! (pip install --no-cache-dir 'pyannote-rs>=2.0.0' || INSTALL_DIR=/opt/venv/bin bash ./scripts/install_pyannote_rs.sh --force); then \
-            echo "WARN: установка pyannote-rs не удалась; воркер продолжит работу на альтернативных бэкендах диаризации"; \
+            echo "WARN: установка pyannote-rs (speed-tier) не удалась; воркер продолжит работу на альтернативных бэкендах диаризации"; \
         fi; \
     fi
 
