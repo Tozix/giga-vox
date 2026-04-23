@@ -4,7 +4,7 @@ services:
       context: ./worker
       dockerfile: Dockerfile
       args:
-        INSTALL_PYANNOTE_RS: "true"
+        INSTALL_PYANNOTE_RS: "false"
         INSTALL_PYANNOTE_AUDIO: "false"
     env_file:
       - ./worker/.env
