@@ -120,13 +120,17 @@ _last_cpu_pct = 0.0
 
 
 def _resource_snapshot() -> ResourceSnapshot:
+    limits = get_runtime_limits()
     with _socket_state_lock:
         active = _active_jobs
         running = _running_jobs
     with _cpu_usage_lock:
         cpu_pct = _last_cpu_pct
     return ResourceSnapshot(
-        cpu_cores=config.NODE_CPU_LIMIT_CORES or os.cpu_count() or 1,
+        cpu_cores=limits.get(
+            "cpu_count",
+            config.NODE_CPU_LIMIT_CORES or os.cpu_count() or 1,
+        ),
         mem_total_mb=config.NODE_MEM_LIMIT_MB
         or (psutil.virtual_memory().total // (1024 * 1024)),
         mem_available_mb=psutil.virtual_memory().available // (1024 * 1024),
@@ -211,6 +215,8 @@ def _should_accept_job() -> bool:
     """CPU-aware admission control."""
     limits = get_runtime_limits()
     max_jobs = limits.get("max_concurrent_jobs", config.CONCURRENT_TASKS)
+    cpu_cores = limits.get("cpu_count", os.cpu_count() or 4)
+    target_pct = float(limits.get("cpu_target_utilization", 0.9)) * 100.0
 
     with _socket_state_lock:
         active = _active_jobs
@@ -222,12 +228,10 @@ def _should_accept_job() -> bool:
         return False
 
     cpu_pct = psutil.cpu_percent(interval=None)
-    cpu_cores = os.cpu_count() or 4
-    target_util = cpu_cores * 0.85
-    if running >= int(target_util):
+    if active > 0 and cpu_pct >= target_pct:
         logger.info(
-            f"Admission: отклонена задача (CPU {cpu_pct:.0f}%, running={running}, "
-            f"active={active}, max={max_jobs})"
+            f"Admission: отклонена задача (CPU {cpu_pct:.0f}%, target={target_pct:.0f}%, "
+            f"running={running}, active={active}, max={max_jobs}, cpu_cores={cpu_cores})"
         )
         return False
 

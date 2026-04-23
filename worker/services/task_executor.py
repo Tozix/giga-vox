@@ -54,7 +54,7 @@ def _get_diarization_semaphore() -> threading.Semaphore:
     global _diarization_semaphore
     with _diarization_semaphore_lock:
         if _diarization_semaphore is None:
-            max_par = max(1, getattr(Config, "DIARIZATION_MAX_PARALLEL", 1))
+            max_par = max(1, get_runtime_limits().get("diarization_max_parallel", 1))
             _diarization_semaphore = threading.Semaphore(max_par)
     return _diarization_semaphore
 
@@ -69,11 +69,10 @@ def init_torch() -> None:
 
     if not torch.cuda.is_available():
         n_cpu = _runtime_limits["cpu_count"]
+        cpu_budget = _runtime_limits.get("cpu_budget", n_cpu)
         max_jobs = _runtime_limits["max_concurrent_jobs"]
-        cpu_threads = _runtime_limits["torch_threads_per_job"]
-
-        if config.TORCH_NUM_THREADS > 0:
-            cpu_threads = min(config.TORCH_NUM_THREADS, cpu_threads)
+        per_job_threads = _runtime_limits["torch_threads_per_job"]
+        cpu_threads = _runtime_limits.get("torch_global_threads", per_job_threads)
 
         torch.set_num_threads(cpu_threads)
         if (
@@ -82,11 +81,10 @@ def init_torch() -> None:
         ):
             torch.set_num_interop_threads(config.TORCH_NUM_INTEROP_THREADS)
 
-        total_capacity = cpu_threads * max_jobs
         logger.info(
-            f"PyTorch CPU threads: {cpu_threads}/job, "
-            f"cpu_count={n_cpu}, max_jobs={max_jobs}, "
-            f"total_capacity={total_capacity}"
+            f"PyTorch CPU threads: global={cpu_threads}, "
+            f"per_job_target={per_job_threads}, cpu_budget={cpu_budget}, "
+            f"cpu_count={n_cpu}, max_jobs={max_jobs}"
         )
 
 

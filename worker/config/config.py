@@ -1,3 +1,4 @@
+import math
 import os
 from pathlib import Path
 from typing import List
@@ -53,6 +54,23 @@ class Config:
             return []
         return [m.strip() for m in val.split(",") if m.strip()]
 
+    @staticmethod
+    def detect_available_cpu_count() -> int:
+        """Возвращает доступное число CPU с учетом affinity/cgroup-лимита ноды."""
+        explicit_limit = int(getattr(Config, "NODE_CPU_LIMIT_CORES", 0) or 0)
+        if explicit_limit > 0:
+            return explicit_limit
+
+        if hasattr(os, "sched_getaffinity"):
+            try:
+                affinity = os.sched_getaffinity(0)
+                if affinity:
+                    return len(affinity)
+            except Exception:
+                pass
+
+        return os.cpu_count() or 4
+
     # GigaAM (https://github.com/salute-developers/GigaAM)
     # ASR-модели, доступные для выбора в запросе
     ASR_MODELS = ("v2_ctc", "v2_rnnt", "v3_ctc", "v3_rnnt", "v3_e2e_ctc", "v3_e2e_rnnt")
@@ -65,20 +83,23 @@ class Config:
     MAX_SEGMENT_LEN = int(os.getenv("MAX_SEGMENT_LEN", "60000"))
     USE_SEGMENT_DELIMITERS = str_to_bool(os.getenv("USE_SEGMENT_DELIMITERS", "False"))
     USE_FP16 = str_to_bool(os.getenv("USE_FP16", "False"))
-    CONCURRENT_TASKS = int(os.getenv("CONCURRENT_TASKS", "1"))
+    CONCURRENT_TASKS = int(os.getenv("CONCURRENT_TASKS", "0"))
     MAX_CONCURRENT_JOBS = int(
         os.getenv("MAX_CONCURRENT_JOBS", "").strip()
-        or os.getenv("CONCURRENT_TASKS", "1")
+        or (str(CONCURRENT_TASKS) if CONCURRENT_TASKS > 0 else "0")
     )
     _asr_seg_par = os.getenv("ASR_SEGMENT_PARALLELISM", "").strip()
     ASR_SEGMENT_PARALLELISM = int(_asr_seg_par) if _asr_seg_par else -1
-    DIARIZATION_MAX_PARALLEL = int(os.getenv("DIARIZATION_MAX_PARALLEL", "1"))
+    DIARIZATION_MAX_PARALLEL = int(os.getenv("DIARIZATION_MAX_PARALLEL", "0"))
     USE_VAD_ONNX = str_to_bool(os.getenv("USE_VAD_ONNX", "True"))
     VAD_MERGE_GAP_MS = int(os.getenv("VAD_MERGE_GAP_MS", "500"))
-    # TORCH_NUM_THREADS: 0 = использовать все доступные CPU (рекомендуется для senko на многопроцессорном сервере)
+    # TORCH_NUM_THREADS: 0 = auto-budget. При MAX_CONCURRENT_JOBS>1 значение
+    # трактуется как целевой CPU-budget на одну задачу, а общий process-wide
+    # torch thread pool вычисляется автоматически.
     TORCH_NUM_THREADS = int(os.getenv("TORCH_NUM_THREADS", "0"))
     _interop = os.getenv("TORCH_NUM_INTEROP_THREADS", "").strip()
     TORCH_NUM_INTEROP_THREADS = int(_interop) if _interop.isdigit() else None
+    CPU_TARGET_UTILIZATION = float(os.getenv("CPU_TARGET_UTILIZATION", "0.9"))
     USE_PUNCTUATION_RESTORATION = str_to_bool(
         os.getenv("USE_PUNCTUATION_RESTORATION", "True")
     )
@@ -264,14 +285,46 @@ class Config:
         Вызывается один раз при старте. Возвращает словарь с лимитами,
         который используется init_torch(), task_executor и giga_am.
         """
-        n_cpu = os.cpu_count() or 4
-        max_jobs = max(1, Config.MAX_CONCURRENT_JOBS)
+        n_cpu = Config.detect_available_cpu_count()
+
+        target_utilization = float(
+            getattr(Config, "CPU_TARGET_UTILIZATION", 0.9) or 0.9
+        )
+        target_utilization = min(0.99, max(0.1, target_utilization))
+        cpu_budget = max(1, math.floor(n_cpu * target_utilization))
+        if n_cpu > 1:
+            cpu_budget = min(cpu_budget, n_cpu - 1)
+        cpu_budget = max(1, min(cpu_budget, n_cpu))
+
+        preferred_threads_per_job = max(1, min(8, cpu_budget))
+
+        configured_max_jobs = int(Config.MAX_CONCURRENT_JOBS)
+        if configured_max_jobs > 0:
+            max_jobs = max(1, configured_max_jobs)
+        else:
+            max_jobs = max(1, math.ceil(cpu_budget / preferred_threads_per_job))
+
+        configured_torch_threads = int(Config.TORCH_NUM_THREADS)
+        if configured_torch_threads > 0:
+            torch_threads_per_job = max(1, configured_torch_threads)
+        else:
+            torch_threads_per_job = max(1, cpu_budget // max_jobs)
 
         asr_par = Config.ASR_SEGMENT_PARALLELISM
         if asr_par <= 0:
-            asr_par = 1 if max_jobs > 1 else max(1, min(n_cpu, 4))
+            asr_par = 1 if max_jobs > 1 else max(1, min(cpu_budget, 4))
 
-        diar_par = max(1, Config.DIARIZATION_MAX_PARALLEL)
+        configured_diar_par = int(Config.DIARIZATION_MAX_PARALLEL)
+        if configured_diar_par > 0:
+            diar_par = max(1, configured_diar_par)
+        else:
+            diar_par = max(
+                1,
+                min(
+                    max_jobs,
+                    math.ceil(cpu_budget / max(1, torch_threads_per_job)),
+                ),
+            )
 
         has_cuda = False
         try:
@@ -281,20 +334,25 @@ class Config:
         except Exception:
             pass
 
-        torch_threads = Config.TORCH_NUM_THREADS
-        if torch_threads <= 0:
-            torch_threads = max(1, n_cpu // max_jobs)
-
-        total = torch_threads * max_jobs
-        if total > n_cpu and not has_cuda:
-            torch_threads = max(1, n_cpu // max_jobs)
+        if has_cuda:
+            torch_global_threads = max(1, min(n_cpu, torch_threads_per_job * max_jobs))
+        elif configured_torch_threads > 0:
+            torch_global_threads = max(1, min(n_cpu, torch_threads_per_job * max_jobs))
+        else:
+            torch_global_threads = max(
+                1,
+                min(cpu_budget, torch_threads_per_job * max_jobs),
+            )
 
         limits = {
             "max_concurrent_jobs": max_jobs,
             "asr_segment_parallelism": asr_par,
             "diarization_max_parallel": diar_par,
-            "torch_threads_per_job": torch_threads,
-            "total_cpu_capacity": torch_threads * max_jobs,
+            "torch_threads_per_job": torch_threads_per_job,
+            "torch_global_threads": torch_global_threads,
+            "total_cpu_capacity": torch_global_threads,
+            "cpu_budget": cpu_budget,
+            "cpu_target_utilization": target_utilization,
             "cpu_count": n_cpu,
             "has_cuda": has_cuda,
         }
