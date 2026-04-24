@@ -51,9 +51,14 @@ python scripts/run_transcription_test.py test_audio/2.mp3 --compare --parallel 4
 # MAX_CONCURRENT_JOBS: max simultaneous tasks in the worker
 # ASR_SEGMENT_PARALLELISM: parallel ASR chunks inside one task (-1 = auto)
 # DIARIZATION_MAX_PARALLEL: concurrent diarize() calls (1 = sequential on CPU)
+# CPU_ADMISSION_MIN_ACTIVE_JOBS: CPU-gate включается только с N активных задач
 MAX_CONCURRENT_JOBS=4
-ASR_SEGMENT_PARALLELISM=-1
-DIARIZATION_MAX_PARALLEL=1
+CONCURRENT_TASKS=0
+ASR_SEGMENT_PARALLELISM=1
+DIARIZATION_MAX_PARALLEL=2
+CPU_TARGET_UTILIZATION=0.95
+CPU_ADMISSION_ENABLED=true
+CPU_ADMISSION_MIN_ACTIVE_JOBS=2
 
 # === DIARIZATION ===
 DIARIZATION_DEVICE=auto

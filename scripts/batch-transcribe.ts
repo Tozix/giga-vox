@@ -7,6 +7,7 @@ import path from 'path'
 const API_URL = process.env.API_URL || 'http://localhost:3000/api/v1'
 const API_TOKEN = process.env.API_TOKEN || ''
 const AUDIO_DIR = process.env.AUDIO_DIR || path.resolve(__dirname, '..', 'test_audio')
+const MODEL = process.env.MODEL || 'v3_e2e_rnnt'
 const POLL_INTERVAL_MS = 3000
 const SUBMIT_CONCURRENCY = Number(process.env.SUBMIT_CONCURRENCY) || 5
 
@@ -28,6 +29,7 @@ type Mode = 'seq' | 'par'
 async function submitTask(filePath: string, diarization: boolean): Promise<string> {
   const form = new FormData()
   form.append('file', fs.createReadStream(filePath))
+  form.append('model', MODEL)
   if (diarization) {
     form.append('diarizationEnabled', 'true')
     form.append('speakerMode', 'auto')
@@ -217,6 +219,7 @@ async function main() {
 
   console.log(`\nРежим: ${modeArg === 'seq' ? 'Последовательный' : 'Параллельный (нагрузочный тест)'}`)
   console.log(`Диаризация: ${diarization ? 'Включена' : 'Выключена'}`)
+  console.log(`Модель: ${MODEL}`)
   console.log(`API: ${API_URL}`)
   console.log(`Папка с аудио: ${AUDIO_DIR}`)
   if (modeArg === 'par') {

@@ -103,6 +103,8 @@ class Config:
     _interop = os.getenv("TORCH_NUM_INTEROP_THREADS", "").strip()
     TORCH_NUM_INTEROP_THREADS = int(_interop) if _interop.isdigit() else None
     CPU_TARGET_UTILIZATION = float(os.getenv("CPU_TARGET_UTILIZATION", "0.9"))
+    CPU_ADMISSION_ENABLED = str_to_bool(os.getenv("CPU_ADMISSION_ENABLED", "true"))
+    CPU_ADMISSION_MIN_ACTIVE_JOBS = int(os.getenv("CPU_ADMISSION_MIN_ACTIVE_JOBS", "1"))
     USE_PUNCTUATION_RESTORATION = str_to_bool(
         os.getenv("USE_PUNCTUATION_RESTORATION", "True")
     )
@@ -404,6 +406,10 @@ class Config:
             "total_cpu_capacity": torch_global_threads,
             "cpu_budget": cpu_budget,
             "cpu_target_utilization": target_utilization,
+            "cpu_admission_enabled": bool(Config.CPU_ADMISSION_ENABLED),
+            "cpu_admission_min_active_jobs": max(
+                0, int(getattr(Config, "CPU_ADMISSION_MIN_ACTIVE_JOBS", 1) or 0)
+            ),
             "cpu_count": n_cpu,
             "has_cuda": has_cuda,
         }

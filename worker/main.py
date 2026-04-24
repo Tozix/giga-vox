@@ -212,31 +212,42 @@ def _is_cancelled(task_id: str) -> bool:
         return task_id in _cancelled_tasks
 
 
-def _should_accept_job() -> bool:
+def _should_accept_job() -> Tuple[bool, str]:
     """CPU-aware admission control."""
     limits = get_runtime_limits()
     max_jobs = limits.get("max_concurrent_jobs", config.CONCURRENT_TASKS)
     cpu_cores = limits.get("cpu_count", os.cpu_count() or 4)
     target_pct = float(limits.get("cpu_target_utilization", 0.9)) * 100.0
+    admission_enabled = bool(limits.get("cpu_admission_enabled", True))
+    admission_min_active = int(limits.get("cpu_admission_min_active_jobs", 1) or 0)
 
     with _socket_state_lock:
         active = _active_jobs
         running = _running_jobs
 
-    if active >= config.NODE_MAX_QUEUE:
-        return False
-    if active >= max_jobs:
-        return False
-
     cpu_pct = psutil.cpu_percent(interval=None)
-    if active > 0 and cpu_pct >= target_pct:
-        logger.info(
-            f"Admission: отклонена задача (CPU {cpu_pct:.0f}%, target={target_pct:.0f}%, "
-            f"running={running}, active={active}, max={max_jobs}, cpu_cores={cpu_cores})"
-        )
-        return False
 
-    return True
+    def _log_reject(reason: str) -> None:
+        logger.info(
+            f"Admission: отклонена задача (reason={reason}, active={active}, "
+            f"running={running}, max_jobs={max_jobs}, node_max_queue={config.NODE_MAX_QUEUE}, "
+            f"cpu_pct={cpu_pct:.0f}%, target_pct={target_pct:.0f}%, "
+            f"admission_enabled={admission_enabled}, "
+            f"admission_min_active={admission_min_active}, cpu_cores={cpu_cores})"
+        )
+
+    if active >= config.NODE_MAX_QUEUE:
+        _log_reject("queue full")
+        return False, "queue full"
+    if active >= max_jobs:
+        _log_reject("max concurrent jobs reached")
+        return False, "max concurrent jobs reached"
+
+    if admission_enabled and active >= admission_min_active and cpu_pct >= target_pct:
+        _log_reject("cpu saturated")
+        return False, "cpu saturated"
+
+    return True, ""
 
 
 @sio.on("task_offer", namespace="/ws/node")
@@ -265,14 +276,15 @@ async def on_task_offer(data: Dict[str, Any]):
         logger.error(f"Невалидный payload задачи: {e}")
         return
 
-    if not _should_accept_job():
+    should_accept, reject_reason = _should_accept_job()
+    if not should_accept:
         try:
             await sio.emit(
                 "task_reject",
                 TaskRejectPayload(
                     task_id=offer.task_id,
                     attempt=offer.attempt,
-                    reason="cpu saturated",
+                    reason=reject_reason or "cpu saturated",
                 ).model_dump(),
                 namespace="/ws/node",
             )
