@@ -490,6 +490,8 @@ def main() -> None:
                     "rtf": round(rtf, 3) if rtf else None,
                     "asr_time": round(proc_time, 1),
                     "backend": diar.get("backend"),
+                    "selected_backend": diar.get("selected_backend"),
+                    "pipeline": diar.get("pipeline"),
                     "diar_segs": diar.get("diarization_segments_count", 0),
                     "assigned_segs": diar.get("assigned_segments_count", 0),
                     "speakers": len(_count_unique_speakers(segs)),

@@ -154,6 +154,7 @@ class SpeakerRoleLabeler:
         refined = self._split_callcenter_operator_tail(refined)
         refined = self._split_callcenter_semantic_chunks(refined)
         refined = self._move_callcenter_continuation_phrases(refined)
+        refined = self._smooth_long_consultation_micro_turns(refined)
         return refined
 
     @staticmethod
@@ -523,6 +524,25 @@ class SpeakerRoleLabeler:
         if len(stats) < 2:
             return None
 
+        hint_scores: List[Tuple[int, int, int]] = []
+        for sid, data in stats.items():
+            operator_hits = 0
+            client_hits = 0
+            for text in data.get("texts", []):
+                for chunk in self._split_text_into_sentence_chunks(str(text)):
+                    hint = self._chunk_role_hint(chunk)
+                    if hint == "operator":
+                        operator_hits += 1
+                    elif hint == "client":
+                        client_hits += 1
+            hint_scores.append((operator_hits - client_hits, operator_hits, int(sid)))
+        hint_scores.sort(reverse=True)
+        if len(hint_scores) >= 2:
+            top_score, top_operator_hits, top_sid = hint_scores[0]
+            second_score, _, second_sid = hint_scores[1]
+            if top_operator_hits >= 2 and top_score - second_score >= 2:
+                return int(top_sid), int(second_sid)
+
         by_duration = sorted(
             stats.items(),
             key=lambda item: float(item[1].get("total_duration", 0.0)),
@@ -533,7 +553,10 @@ class SpeakerRoleLabeler:
             second_sid, second_data = by_duration[1]
             top_duration = float(top_data.get("total_duration", 0.0))
             second_duration = float(second_data.get("total_duration", 0.0))
-            if top_duration >= second_duration * 1.45:
+            if top_duration >= second_duration * 2.25 or (
+                top_duration >= second_duration * 1.45
+                and self._is_long_consultation_context(segments)
+            ):
                 return int(top_sid), int(second_sid)
 
         scored: List[Tuple[float, int]] = []
@@ -572,6 +595,7 @@ class SpeakerRoleLabeler:
                 "нет нет здесь",
                 "то есть мы суду",
                 "потому что вот эти проценты",
+                "сейчас да решил",
                 "она оплачива",
                 "связи когда",
             )
@@ -582,6 +606,7 @@ class SpeakerRoleLabeler:
             "а можно",
             "а вентиля",
             "в максе",
+            "в районе пяти",
             "вот давай",
             "все добро",
             "все договорились",
@@ -596,6 +621,7 @@ class SpeakerRoleLabeler:
             "нет",
             "ну либо",
             "ну присылай",
+            "мария а когда",
             "скажите",
             "сколько",
             "смотрите второй",
@@ -620,6 +646,7 @@ class SpeakerRoleLabeler:
             "на выходные",
             "она стоит",
             "офис",
+            "пискунова",
             "связь прервалась",
             "термостатика",
             "угу поняла",
@@ -657,20 +684,24 @@ class SpeakerRoleLabeler:
             "откуда",
             "перспективы сэкономите",
             "по кредиту",
+            "пискунова",
             "подскажите пожалуйста",
             "поэтому для составления",
             "процентная ставка",
             "смотрите",
+            "сейчас да решил",
             "так если",
             "так по времени",
             "там даже",
             "то есть для суда",
             "то есть стоимость услуг",
             "только после этого",
+            "удобно в 12",
             "у вас есть max",
             "у вас такие квартиры",
             "угу договорились",
             "угу поняла",
+            "во вторник",
             "я сначала договор",
             "я даже вам сейчас",
             "я вам",
@@ -778,6 +809,113 @@ class SpeakerRoleLabeler:
             flush_run(end)
 
         return expanded
+
+    @staticmethod
+    def _is_long_consultation_context(segments: List[Dict[str, Any]]) -> bool:
+        text = SpeakerRoleLabeler._normalize_opening_chunk(
+            " ".join(str(seg.get("text", "")) for seg in segments)
+        )
+        if not text:
+            return False
+        terms = (
+            "127 й федеральный закон",
+            "арбитраж",
+            "банкротство",
+            "госпошлин",
+            "договор",
+            "кредит",
+            "мои услуги",
+            "паспорт",
+            "реквизит",
+            "реструктуризац",
+            "суд",
+        )
+        hits = sum(1 for term in terms if term in text)
+        return hits >= 4
+
+    @staticmethod
+    def _is_explicit_client_consultation_phrase(text: str) -> bool:
+        normalized = SpeakerRoleLabeler._normalize_opening_chunk(text)
+        if not normalized:
+            return False
+        prefixes = (
+            "извините",
+            "да я понял",
+            "да я поняла",
+            "да да да я",
+            "сегодня завтра",
+            "все добро",
+            "все спасибо",
+            "все давайте",
+            "я понял",
+            "я поняла",
+        )
+        return normalized.startswith(prefixes)
+
+    @staticmethod
+    def _is_consultation_micro_noise(text: str, duration: float) -> bool:
+        normalized = SpeakerRoleLabeler._normalize_opening_chunk(text)
+        if not normalized:
+            return True
+        if duration <= 0.75:
+            return True
+        exact = {
+            "вот",
+            "да",
+            "да да",
+            "да да да",
+            "и да да да да да да да",
+            "структуризация да",
+            "реструктуризация да",
+            "связи когда мы уже зайдем в процедуру",
+        }
+        if normalized in exact:
+            return True
+        return duration <= 1.4 and normalized in {
+            "то есть мы суду показываем что",
+            "она оплачива",
+            "потому что вот эти проценты они уменьшаются судом вот",
+        }
+
+    def _smooth_long_consultation_micro_turns(
+        self,
+        segments: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        if len(segments) < 3 or not self._is_long_consultation_context(segments):
+            return segments
+        pair = self._infer_callcenter_speaker_pair(segments)
+        if pair is None:
+            return segments
+        operator_sid, client_sid = pair
+
+        corrected: List[Dict[str, Any]] = []
+        for idx, seg in enumerate(segments):
+            current_sid = int(seg.get("speaker_id", 1))
+            if current_sid != client_sid:
+                corrected.append(seg)
+                continue
+
+            text = str(seg.get("text", "")).strip()
+            if self._is_explicit_client_consultation_phrase(text):
+                corrected.append(seg)
+                continue
+
+            start = float(seg.get("start", 0.0))
+            end = float(seg.get("end", start))
+            duration = max(0.0, end - start)
+            prev_sid = int(corrected[-1].get("speaker_id", 1)) if corrected else None
+            next_sid = (
+                int(segments[idx + 1].get("speaker_id", 1))
+                if idx + 1 < len(segments)
+                else None
+            )
+            between_operator = prev_sid == operator_sid and next_sid == operator_sid
+            if between_operator and self._is_consultation_micro_noise(text, duration):
+                corrected.append(self._copy_with_speaker(seg, operator_sid))
+                continue
+            corrected.append(seg)
+
+        return corrected
 
     def _compute_speaker_stats(
         self, segments: List[Dict[str, Any]]

@@ -1,0 +1,182 @@
+{
+  "version": 1,
+  "description": "Фразовые эталоны для регрессионной оценки диаризации call-center звонков.",
+  "records": [
+    {
+      "company": "Гордо",
+      "record_id": "d7e16ffd-1707-4305-a38c-605e92bdddd7",
+      "filename": "gordo-d7e16ffd.mp3",
+      "audio_url": "https://app.inovatson.ru/storage/audios/uploads/company_807893f9-904e-4e10-8354-5122e8776bd1/19dc8e046c2d33ecd6a5b8e5fec6ae41.mp3",
+      "expected_speakers": 2,
+      "min_speaker_changes": 18,
+      "expectations": [
+        {
+          "type": "role_sequence",
+          "min_ok": 6,
+          "items": [
+            { "role": "client", "phrase": "Мария, а когда вы работаете" },
+            { "role": "operator", "phrase": "Во вторник как у вас по времени" },
+            { "role": "client", "phrase": "В районе пяти миллионов" },
+            { "role": "client", "phrase": "Смотрите, а где адрес" },
+            { "role": "operator", "phrase": "Пискунова 136" },
+            { "role": "client", "phrase": "Давайте в три" },
+            { "role": "operator", "phrase": "будем ждать вас во вторник" }
+          ]
+        },
+        {
+          "type": "different_speaker",
+          "phrases": ["Смотрите, а где адрес", "Пискунова 136"],
+          "min_found": 2
+        }
+      ]
+    },
+    {
+      "company": "Гордо",
+      "record_id": "6183c8e9-e62d-40c7-8259-0a9f3c4dc973",
+      "filename": "gordo-6183c8e9.mp3",
+      "audio_url": "https://app.inovatson.ru/storage/audios/uploads/company_807893f9-904e-4e10-8354-5122e8776bd1/50449f0fe7bfc440298e13df4fb1b699.mp3",
+      "expected_speakers": 2,
+      "min_speaker_changes": 18,
+      "expectations": [
+        {
+          "type": "role_sequence",
+          "min_ok": 7,
+          "items": [
+            { "role": "client", "phrase": "Вот первый этаж" },
+            { "role": "operator", "phrase": "Он первый этаж" },
+            { "role": "client", "phrase": "Тараканов" },
+            { "role": "operator", "phrase": "Господи" },
+            { "role": "operator", "phrase": "Никого слава богу" },
+            { "role": "operator", "phrase": "Там не может ничего промерзать" },
+            { "role": "operator", "phrase": "А там уже живут люди" },
+            { "role": "client", "phrase": "А пятиэтажные" }
+          ]
+        },
+        {
+          "type": "monologue",
+          "phrases": ["Господи", "Откуда здесь тараканы", "Никого слава богу", "Там не может ничего промерзать"],
+          "min_found": 3,
+          "min_same_ratio": 0.75
+        }
+      ]
+    },
+    {
+      "company": "Альфа",
+      "record_id": "e18aad63-2037-4a63-b8b5-10023e7de402",
+      "filename": "alfa-e18aad63.mp3",
+      "audio_url": "https://app.inovatson.ru/storage/audios/uploads/company_1f024d7e-e19c-6444-9d11-508fd7577857/d02b71525b90554a66e2ffe05efc2f4a.mp3",
+      "expected_speakers": 2,
+      "min_speaker_changes": 20,
+      "expectations": [
+        {
+          "type": "same_speaker",
+          "phrases": ["Альфа Девеломент", "Связь прервалась", "Разговаривали с вами"],
+          "min_found": 3
+        },
+        {
+          "type": "role_sequence",
+          "min_ok": 6,
+          "items": [
+            { "role": "client", "phrase": "Ну либо ипотека" },
+            { "role": "operator", "phrase": "Угу поняла" },
+            { "role": "client", "phrase": "только на выходные" },
+            { "role": "operator", "phrase": "На выходные" },
+            { "role": "client", "phrase": "Хорошо спасибо" },
+            { "role": "operator", "phrase": "Будем ждать" }
+          ]
+        }
+      ]
+    },
+    {
+      "company": "Warmmet",
+      "record_id": "d3bb8a5e-e08d-496c-b21b-2b22d85a3f58",
+      "filename": "warmmet-d3bb8a5e.mp3",
+      "audio_url": "https://app.inovatson.ru/storage/audios/uploads/company_a37e9d19-a88f-4b95-b625-97371d368a48/bb7ade5cccb3f5cee6c18b4fc1362ab3.mp3",
+      "expected_speakers": 2,
+      "min_speaker_changes": 20,
+      "expectations": [
+        {
+          "type": "role_sequence",
+          "min_ok": 7,
+          "items": [
+            { "role": "client", "phrase": "либо предпоследний вариант" },
+            { "role": "operator", "phrase": "Да смотрите Лариса" },
+            { "role": "client", "phrase": "Я поняла" },
+            { "role": "operator", "phrase": "Да это скидка" },
+            { "role": "client", "phrase": "Ну присылай" },
+            { "role": "client", "phrase": "Угу угу" },
+            { "role": "operator", "phrase": "Термостатика" },
+            { "role": "operator", "phrase": "Ну это хороший" }
+          ]
+        },
+        {
+          "type": "monologue",
+          "phrases": ["Это да это здесь", "Давай все в одном месте", "Термостатика", "Ну это хороший"],
+          "min_found": 3,
+          "min_same_ratio": 0.75
+        }
+      ]
+    },
+    {
+      "company": "Флора-фауна",
+      "record_id": "67484c23-9607-452b-a536-b79e37702900",
+      "filename": "flora-67484c23.mp3",
+      "audio_url": "https://app.inovatson.ru/storage/audios/uploads/company_1f024d7e-e18b-62d2-a12a-ab77b8ddb3af/14b0071f5773eb5a51337ce1f674c902.mp3",
+      "expected_speakers": 2,
+      "min_speaker_changes": 24,
+      "expectations": [
+        {
+          "type": "role_sequence",
+          "min_ok": 7,
+          "items": [
+            { "role": "client", "phrase": "Алло" },
+            { "role": "operator", "phrase": "Наталья это Анна" },
+            { "role": "client", "phrase": "Скажите вообще ценовую политику" },
+            { "role": "operator", "phrase": "Ценовую политику А вы какие варианты" },
+            { "role": "client", "phrase": "Сколько она стоит" },
+            { "role": "operator", "phrase": "Она стоит 25" },
+            { "role": "client", "phrase": "Вот давай" },
+            { "role": "operator", "phrase": "Можно подъехать" }
+          ]
+        }
+      ]
+    },
+    {
+      "company": "БФЛ ПРО",
+      "record_id": "6b0f2500-914a-4170-8b44-27aa53bc5ff9",
+      "filename": "bfl-6b0f2500.mp3",
+      "audio_url": "https://app.inovatson.ru/storage/audios/uploads/company_599f5d59-be6c-4225-bc4c-83e762eeb98b/2ce302290fc8338652afdf0dc7fd8889.mp3",
+      "expected_speakers": 2,
+      "min_speaker_changes": 12,
+      "max_speaker_changes": 42,
+      "expectations": [
+        {
+          "type": "monologue",
+          "phrases": [
+            "Смотрите да памятку",
+            "заходим в процедуру",
+            "То есть для суда это будет даже лучше",
+            "ознакомиться со списком моих дел",
+            "по моим реквизитам",
+            "Я сначала договор составляю"
+          ],
+          "min_found": 5,
+          "min_same_ratio": 0.8
+        },
+        {
+          "type": "role_sequence",
+          "min_ok": 6,
+          "items": [
+            { "role": "operator", "phrase": "Смотрите да памятку" },
+            { "role": "client", "phrase": "Извините извините" },
+            { "role": "operator", "phrase": "Нет нет здесь" },
+            { "role": "client", "phrase": "Да я понял" },
+            { "role": "operator", "phrase": "Я сначала договор составляю" },
+            { "role": "client", "phrase": "Все добро" },
+            { "role": "client", "phrase": "Давайте на связи" }
+          ]
+        }
+      ]
+    }
+  ]
+}
