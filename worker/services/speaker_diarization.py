@@ -22,6 +22,7 @@ from sklearn.metrics.pairwise import cosine_similarity
 from config.config import Config
 from logger import NestLogger
 from services.audio_utils import _is_already_16k_mono_wav_fast
+from services.vad_service import VadService
 
 
 def _load_audio_pydub(audio_path: str) -> AudioSegment:
@@ -148,6 +149,7 @@ class SpeakerDiarizationService:
         self.wespeaker_service = None
         self.pyannote_rs_service = None
         self.pyannote_audio_service = None
+        self.vad_service = VadService(config=config, logger=self.logger)
         self._backend_init_lock = threading.Lock()
         self._last_debug_lock = threading.Lock()
         self._last_diarization_debug: Dict[str, Any] = {}
@@ -669,10 +671,17 @@ class SpeakerDiarizationService:
             "duration_sec": 0.0,
             "channels": 1,
             "sample_rate": 16000,
+            "sample_width": 2,
             "telephony_like": False,
             "speech_ratio": None,
             "short_speech_ratio": None,
             "speech_fragments_per_min": None,
+            "rms": None,
+            "peak": None,
+            "crest_factor": None,
+            "near_silence_ratio": None,
+            "channel_correlation": None,
+            "channel_energy_ratio": None,
         }
         try:
             audio = _load_audio_pydub(audio_path)
@@ -680,7 +689,63 @@ class SpeakerDiarizationService:
             profile["duration_sec"] = round(duration_sec, 3)
             profile["channels"] = int(audio.channels)
             profile["sample_rate"] = int(audio.frame_rate)
-            profile["telephony_like"] = bool(audio.frame_rate <= 16000)
+            profile["sample_width"] = int(audio.sample_width)
+
+            full_scale = float((1 << (8 * max(audio.sample_width, 1) - 1)) - 1)
+            samples = np.array(audio.get_array_of_samples(), dtype=np.float64)
+            if audio.channels > 1 and samples.size >= audio.channels:
+                samples = samples.reshape((-1, audio.channels)).mean(axis=1)
+            if samples.size > 0 and full_scale > 0:
+                abs_samples = np.abs(samples)
+                rms = float(np.sqrt(np.mean(samples**2)))
+                peak = float(np.max(abs_samples))
+                profile["rms"] = round(rms / full_scale, 6)
+                profile["peak"] = round(peak / full_scale, 6)
+                if rms > 1e-9:
+                    profile["crest_factor"] = round(peak / rms, 4)
+                near_silence_threshold = full_scale * 0.015
+                profile["near_silence_ratio"] = round(
+                    float(np.mean(abs_samples <= near_silence_threshold)),
+                    4,
+                )
+
+            if profile["channels"] >= 2:
+                stereo = np.array(audio.get_array_of_samples(), dtype=np.float64)
+                if stereo.size >= profile["channels"]:
+                    stereo = stereo.reshape((-1, profile["channels"]))
+                    left = stereo[:, 0]
+                    right = stereo[:, 1]
+                    left_centered = left - np.mean(left)
+                    right_centered = right - np.mean(right)
+                    denom = np.sqrt(
+                        np.sum(left_centered**2) * np.sum(right_centered**2)
+                    )
+                    if denom > 1e-9:
+                        corr = float(np.sum(left_centered * right_centered) / denom)
+                        profile["channel_correlation"] = round(corr, 4)
+                    left_energy = float(np.mean(left**2))
+                    right_energy = float(np.mean(right**2))
+                    ratio = max(left_energy, right_energy) / max(
+                        min(left_energy, right_energy),
+                        1e-9,
+                    )
+                    profile["channel_energy_ratio"] = round(ratio, 3)
+
+            telephony_like = bool(audio.frame_rate <= 16000)
+            auto_telephony = bool(getattr(self.config, "TELEPHONY_AUTO_DETECT", True))
+            if auto_telephony and samples.size > 0 and audio.frame_rate > 0:
+                max_analyze = min(samples.size, int(audio.frame_rate * 30))
+                if max_analyze > 2048:
+                    mono = samples[:max_analyze] / max(full_scale, 1.0)
+                    spectrum = np.abs(np.fft.rfft(mono))
+                    freqs = np.fft.rfftfreq(mono.size, d=1.0 / float(audio.frame_rate))
+                    total_energy = float(np.sum(spectrum))
+                    if total_energy > 1e-9:
+                        low_band = float(np.sum(spectrum[(freqs >= 200.0) & (freqs <= 3400.0)]))
+                        high_band = float(np.sum(spectrum[freqs > 3800.0]))
+                        if low_band > 0.0 and (high_band / low_band) < 0.18:
+                            telephony_like = True
+            profile["telephony_like"] = telephony_like
         except Exception as exc:
             self.logger.warn("Audio profile: не удалось прочитать файл: %s", exc)
             return profile
@@ -693,24 +758,20 @@ class SpeakerDiarizationService:
                 _prepare_wav_mono_pydub(audio_path, tmp_path, normalize_peak=False)
                 wav_path = tmp_path
 
-            from silero_vad import get_speech_timestamps, load_silero_vad, read_audio
-
-            vad_model = load_silero_vad(onnx=True)
-            wav = read_audio(wav_path)
-            speech_timestamps = get_speech_timestamps(
-                wav,
-                vad_model,
-                threshold=float(
-                    getattr(self.config, "DIARIZATION_VAD_THRESHOLD", 0.52)
-                ),
-                min_speech_duration_ms=int(
-                    getattr(self.config, "DIARIZATION_VAD_MIN_SPEECH_MS", 250)
-                ),
-                min_silence_duration_ms=int(
-                    getattr(self.config, "DIARIZATION_VAD_MIN_SILENCE_MS", 120)
-                ),
-                return_seconds=True,
+            vad_result = self.vad_service.detect_speech(
+                wav_path,
+                profile='auto',
+                purpose='profile',
+                hints={
+                    'preprocessing_profile': (
+                        'telephony' if profile.get('telephony_like') else 'minimal'
+                    )
+                },
             )
+            speech_timestamps = [
+                {'start': start, 'end': end}
+                for start, end in vad_result.segments_sec
+            ]
             if speech_timestamps:
                 total_speech = sum(
                     max(0.0, float(seg["end"]) - float(seg["start"]))
@@ -734,6 +795,12 @@ class SpeakerDiarizationService:
                     len(speech_timestamps) / max(duration_sec / 60.0, 1e-6),
                     3,
                 )
+            profile['vad'] = {
+                'speech_ratio': vad_result.speech_ratio,
+                'threshold_used': vad_result.threshold_used,
+                'fallbacks': vad_result.fallbacks,
+                'quality_flags': vad_result.quality_flags,
+            }
         except Exception as exc:
             self.logger.info("Audio profile: VAD-метрики недоступны: %s", exc)
         finally:
@@ -2458,7 +2525,22 @@ class SpeakerDiarizationService:
             tail = " ".join(words[cursor:]).strip()
             if tail:
                 pieces[-1]["text"] = (pieces[-1]["text"] + " " + tail).strip()
+
+        # Гарантия сохранности текста: при несоответствии возвращаем unsplit сегмент.
+        source_tokens = self._normalize_text_for_preservation(text)
+        split_tokens = self._normalize_text_for_preservation(
+            " ".join((piece.get("text") or "").strip() for piece in pieces)
+        )
+        if source_tokens != split_tokens:
+            speaker = self._dominant_speaker_from_pieces(aligned_pieces)
+            return [{"start": start, "end": end, "text": text, "speaker_id": speaker}]
         return pieces
+
+    @staticmethod
+    def _normalize_text_for_preservation(text: str) -> List[str]:
+        normalized = (text or "").strip().lower().replace("ё", "е")
+        normalized = re.sub(r"\s+", " ", normalized).strip()
+        return normalized.split() if normalized else []
 
     @staticmethod
     def _dominant_speaker_from_pieces(pieces: List[Dict[str, Any]]) -> int:
@@ -2930,9 +3012,18 @@ class SpeakerDiarizationService:
             else:
                 merged.append(dict(seg))
 
+        policy = str(
+            getattr(self.config, "DIARIZATION_MICRO_TURN_POLICY", "merge_artifacts")
+        ).strip().lower()
+        is_telephony = (
+            str(getattr(self.config, "PREPROCESSING_PROFILE", "minimal")) == "telephony"
+        )
+        if is_telephony and policy == "merge_artifacts":
+            policy = "preserve"
+
         # suppress short A-B-A ping-pong artifacts
         i = 1
-        while i < len(merged) - 1:
+        while policy != "preserve" and i < len(merged) - 1:
             prev = merged[i - 1]
             cur = merged[i]
             nxt = merged[i + 1]
@@ -2946,9 +3037,12 @@ class SpeakerDiarizationService:
                 and gap_prev_ms <= merge_gap_ms
                 and gap_next_ms <= merge_gap_ms
             ):
-                prev["end"] = nxt["end"]
-                merged.pop(i + 1)
-                merged.pop(i)
+                if policy == "aggressive" or cur_ms <= (min_turn_ms * 0.75):
+                    prev["end"] = nxt["end"]
+                    merged.pop(i + 1)
+                    merged.pop(i)
+                    continue
+                i += 1
                 continue
             i += 1
 

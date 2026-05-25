@@ -12,6 +12,7 @@ import torch
 from config.config import Config
 from logger import NestLogger
 from services.audio_utils import _is_already_16k_mono_wav_fast
+from services.vad_service import VadService
 
 
 def _find_wespeaker_package_path() -> list:
@@ -77,9 +78,7 @@ class WeSpeakerDiarizationService:
         self.clustering_type = getattr(config, "WESPEAKER_CLUSTERING", "agglomerative")
 
         self._ws_model = None
-        self._vad_model = None
-        self._read_audio_fn = None
-        self._get_speech_ts_fn = None
+        self._vad_service = VadService(config=config, logger=self.logger)
         self._init_model()
 
     def _resolve_device(self) -> str:
@@ -129,8 +128,6 @@ class WeSpeakerDiarizationService:
 
         self._ws_model = model
         self._embed_dim = model_args.get("embed_dim", 256)
-
-        self._init_vad()
 
         self.logger.info(
             "WeSpeaker модель загружена: %s (%s), device=%s, clustering=%s, window=%.2fs, shift=%.2fs",
@@ -217,16 +214,6 @@ class WeSpeakerDiarizationService:
 
         self.logger.info("Модель скачана и распакована: %s", model_dir)
         return model_dir
-
-    def _init_vad(self) -> None:
-        from silero_vad import load_silero_vad, read_audio, get_speech_timestamps
-
-        try:
-            self._vad_model = load_silero_vad(onnx=True)
-        except Exception:
-            self._vad_model = load_silero_vad(onnx=False)
-        self._read_audio_fn = read_audio
-        self._get_speech_ts_fn = get_speech_timestamps
 
     def diarize(
         self,
@@ -330,29 +317,17 @@ class WeSpeakerDiarizationService:
                     pass
 
     def _perform_vad(self, wav_path: str) -> List[Tuple[float, float]]:
-        vad_threshold = float(getattr(self.config, "DIARIZATION_VAD_THRESHOLD", 0.52))
-        min_silence_ms = int(
-            getattr(self.config, "DIARIZATION_VAD_MIN_SILENCE_MS", 120)
+        vad_result = self._vad_service.detect_speech(
+            wav_path,
+            profile='auto',
+            purpose='diarization',
+            hints={
+                'preprocessing_profile': str(
+                    getattr(self.config, 'PREPROCESSING_PROFILE', 'minimal')
+                )
+            },
         )
-        min_speech_ms = int(getattr(self.config, "DIARIZATION_VAD_MIN_SPEECH_MS", 250))
-
-        wav = self._read_audio_fn(wav_path)
-        speech_timestamps = self._get_speech_ts_fn(
-            wav,
-            self._vad_model,
-            threshold=vad_threshold,
-            min_speech_duration_ms=min_speech_ms,
-            min_silence_duration_ms=min_silence_ms,
-            return_seconds=False,
-        )
-
-        segments: List[Tuple[float, float]] = []
-        sr = 16000
-        for ts in speech_timestamps:
-            start_sec = float(ts["start"]) / sr
-            end_sec = float(ts["end"]) / sr
-            segments.append((start_sec, end_sec))
-        return segments
+        return list(vad_result.segments_sec)
 
     def _generate_subsegments(
         self, vad_segments: List[Tuple[float, float]]

@@ -2,20 +2,19 @@ import asyncio
 import os
 import re
 import tempfile
-import threading
 import time
 import warnings
 from contextlib import contextmanager
-from typing import Awaitable, Callable, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 from logger import NestLogger
 import aiohttp
 import gigaam
 import torch
 from pydub import AudioSegment
-from silero_vad import load_silero_vad, get_speech_timestamps
 import gc
 from services.punctuation_restorer import PunctuationRestorer
 from services.asr_lexicon_normalizer import AsrLexiconNormalizer
+from services.vad_service import VadService
 
 
 class AudioTranscriberGigaAM:
@@ -35,26 +34,8 @@ class AudioTranscriberGigaAM:
                 download_root=config.MODEL_PATH,
             )
 
-            # Инициализация VAD. При проблемах с ONNX автоматически откатываемся на PyTorch-версию.
-            use_vad_onnx = getattr(config, "USE_VAD_ONNX", True)
-            try:
-                self.vad_model = load_silero_vad(onnx=use_vad_onnx, opset_version=16)
-                self.logger.info(f"VAD инициализирован (onnx={use_vad_onnx})")
-            except Exception as vad_exc:
-                if use_vad_onnx:
-                    self.logger.warn(
-                        f"Не удалось загрузить VAD через ONNX: {vad_exc}. "
-                        "Переходим на PyTorch VAD."
-                    )
-                    self.vad_model = load_silero_vad(onnx=False)
-                else:
-                    raise
-            if hasattr(self.vad_model, "to"):
-                self.vad_model.to(
-                    "cpu"
-                )  # Воркеры будут забирать основную нагрузку на CPU
-
         self.sample_rate = 16000
+        self.vad_service = VadService(config=config, logger=self.logger)
 
         # Базовые параметры сегментации
         self.min_silence_len = int(config.MIN_SILENCE_LEN)
@@ -111,8 +92,6 @@ class AudioTranscriberGigaAM:
         self.auto_tune_segmentation = bool(
             getattr(config, "ASR_SEGMENTATION_AUTO_TUNE", True)
         )
-        # Lock для VAD — TorchScript VAD не thread-safe (internal state corruption)
-        self._vad_lock = threading.Lock()
 
         # Флаг для разделения сегментов
         self.segment_delimiter = (
@@ -332,7 +311,12 @@ class AudioTranscriberGigaAM:
         normalized = re.sub(r"\s+", " ", normalized).strip()
         return normalized.split() if normalized else []
 
-    def _trim_text_overlap(self, previous_text: str, current_text: str) -> str:
+    def _trim_text_overlap(
+        self,
+        previous_text: str,
+        current_text: str,
+        allow_full_trim: bool = False,
+    ) -> str:
         current_text = (current_text or "").strip()
         if not previous_text or not current_text:
             return current_text
@@ -354,7 +338,7 @@ class AudioTranscriberGigaAM:
 
         raw_tokens = current_text.split()
         if overlap >= len(raw_tokens):
-            return ""
+            return "" if allow_full_trim else current_text
         return " ".join(raw_tokens[overlap:]).strip()
 
     def _expand_chunk_with_overlap(
@@ -428,49 +412,45 @@ class AudioTranscriberGigaAM:
     def _safe_split_audio(
         self,
         audio: AudioSegment,
-        threshold: float = 0.5,
+        threshold: Optional[float] = None,
         segmentation_params: Optional[dict] = None,
-    ) -> List[Tuple[int, int]]:
-        """Разбивка аудио с использованием Silero VAD для максимальной точности"""
+    ) -> Tuple[List[Tuple[int, int]], Dict[str, Any]]:
+        """Разбивка аудио через общий VadService."""
         params = segmentation_params or {}
         min_segment_len = int(params.get("min_segment_len", self.min_segment_len))
-        min_silence_len = int(params.get("min_silence_len", self.min_silence_len))
         max_segment_len = int(params.get("max_segment_len", self.max_segment_len))
         vad_merge_gap_ms = int(params.get("vad_merge_gap_ms", self.vad_merge_gap_ms))
-        # Fallback на pydub если VAD модель не загружена
-        if self.vad_model is None:
-            return self._pydub_split_audio(audio, segmentation_params=params)
-
-        chunks = []
-
-        # Получаем numpy array напрямую из pydub
-        samples = torch.tensor(audio.get_array_of_samples(), dtype=torch.float32)
-
-        # Нормализация для VAD (требуется float32 от -1.0 до 1.0)
-        # Если аудио стерео - берем только один канал (обычно pydub конвертирует в моно при загрузке)
-        if audio.channels > 1:
-            samples = samples.view(-1, audio.channels)[:, 0]
-
-        samples = samples / (1 << (8 * audio.sample_width - 1))
-
-        # VAD не thread-safe — TorchScript internal state corruption при параллельных вызовах
-        with self._vad_lock:
-            speech_timestamps = get_speech_timestamps(
-                samples,
-                self.vad_model,
-                threshold=threshold,
-                sampling_rate=self.sample_rate,
-                min_speech_duration_ms=min_segment_len,
-                min_silence_duration_ms=min_silence_len,
-                window_size_samples=512,
+        preprocessing_profile = str(
+            params.get(
+                "preprocessing_profile",
+                getattr(self.config, "PREPROCESSING_PROFILE", "minimal"),
             )
+        )
 
-        # Преобразуем семплы в миллисекунды для pydub
-        for ts in speech_timestamps:
-            start_ms = int(ts["start"] / self.sample_rate * 1000)
-            end_ms = int(ts["end"] / self.sample_rate * 1000)
+        hints = {
+            "segmentation_params": params,
+            "preprocessing_profile": preprocessing_profile,
+        }
+        if threshold is not None:
+            hints["force_threshold"] = threshold
 
-            # Проверяем, если кусок слишком длинный для GigaAM - попытаемся разбить
+        vad_result = self.vad_service.detect_speech(
+            audio,
+            profile=preprocessing_profile,
+            purpose="asr",
+            hints=hints,
+        )
+        vad_diagnostics = {
+            "speech_ratio": vad_result.speech_ratio,
+            "threshold_used": vad_result.threshold_used,
+            "params_used": vad_result.params_used,
+            "fallbacks": vad_result.fallbacks,
+            "coverage_gaps": vad_result.coverage_gaps,
+            "quality_flags": vad_result.quality_flags,
+        }
+
+        chunks: List[Tuple[int, int]] = []
+        for start_ms, end_ms in vad_result.segments_ms:
             chunks.extend(
                 self._split_chunk_preserving_short_tail(
                     start_ms,
@@ -479,83 +459,70 @@ class AudioTranscriberGigaAM:
                     min_segment_len=min_segment_len,
                 )
             )
-
-        return self._merge_neighbor_chunks(
-            chunks,
-            merge_gap_ms=vad_merge_gap_ms,
-            max_segment_len=max_segment_len,
-        )
+        if chunks:
+            chunks = self._merge_neighbor_chunks(
+                chunks,
+                merge_gap_ms=vad_merge_gap_ms,
+                max_segment_len=max_segment_len,
+            )
+        return chunks, vad_diagnostics
 
     async def _adaptive_split_audio(
         self,
         audio: AudioSegment,
         segmentation_params: Optional[dict] = None,
-    ) -> List[Tuple[int, int]]:
-        """Сегментация с регулировкой чувствительности (threshold) VAD"""
+    ) -> Tuple[List[Tuple[int, int]], Dict[str, Any]]:
+        """Сегментация через общий VAD с fallback-профилями."""
         loop = asyncio.get_event_loop()
-        vad_threshold = 0.5  # Оптимальный порог для VAD по умолчанию
-        retries = 0
+        params = segmentation_params or {}
+        preprocessing_profile = str(
+            params.get(
+                "preprocessing_profile",
+                getattr(self.config, "PREPROCESSING_PROFILE", "minimal"),
+            )
+        )
 
-        while retries < self.max_retries:
-            try:
-                chunks = await loop.run_in_executor(
-                    None,
-                    self._safe_split_audio,
-                    audio,
-                    vad_threshold,
-                    segmentation_params,
-                )
-
-                # Если VAD ничего не нашел (возможно тихая речь), уменьшаем порог
-                if not chunks:
-                    if retries == self.max_retries - 1:
-                        # В крайнем случае возвращаем весь файл целиком кусками
-                        self.logger.warn(
-                            "VAD не нашел речь, разбиваем равномерно по длине."
-                        )
-                        total_ms = len(audio)
-                        params = segmentation_params or {}
-                        return self._split_chunk_preserving_short_tail(
-                            0,
-                            total_ms,
-                            max_segment_len=int(
-                                params.get("max_segment_len", self.max_segment_len)
-                            ),
-                            min_segment_len=int(
-                                params.get("min_segment_len", self.min_segment_len)
-                            ),
-                        )
-                    raise ValueError("Не удалось найти речевые отрезки")
-
+        try:
+            chunks, vad_diagnostics = await loop.run_in_executor(
+                None,
+                self._safe_split_audio,
+                audio,
+                None,
+                {**params, "preprocessing_profile": preprocessing_profile},
+            )
+            if chunks:
                 self.logger.debug(
-                    f"Успешная сегментация: "
-                    f"порог VAD={vad_threshold:.2f}, "
-                    f"сегментов={len(chunks)}"
+                    "VAD сегментация: profile=%s, segments=%d, speech_ratio=%.4f",
+                    preprocessing_profile,
+                    len(chunks),
+                    float(vad_diagnostics.get("speech_ratio", 0.0)),
                 )
-                return chunks
-            except Exception as e:
-                self.logger.warn(
-                    f"Ошибка сегментации (попытка {retries + 1}/{self.max_retries}): {str(e)}"
-                )
-                if retries >= self.max_retries - 1:
-                    # Fallback: равномерная разбивка без VAD (совместимость Silero VAD с torch 2.8 и т.п.)
-                    self.logger.warn("Переход на равномерную сегментацию без VAD.")
-                    total_ms = len(audio)
-                    params = segmentation_params or {}
-                    return self._split_chunk_preserving_short_tail(
-                        0,
-                        total_ms,
-                        max_segment_len=int(
-                            params.get("max_segment_len", self.max_segment_len)
-                        ),
-                        min_segment_len=int(
-                            params.get("min_segment_len", self.min_segment_len)
-                        ),
-                    )
-                vad_threshold -= 0.15
-                retries += 1
+                return chunks, vad_diagnostics
+        except Exception as exc:
+            self.logger.warn("Ошибка сегментации через VadService: %s", exc)
 
-        raise RuntimeError(f"Не удалось разбить аудио после {self.max_retries} попыток")
+        self.logger.warn("VAD не нашел речь, разбиваем равномерно по длине.")
+        total_ms = len(audio)
+        return (
+            self._split_chunk_preserving_short_tail(
+                0,
+                total_ms,
+                max_segment_len=int(params.get("max_segment_len", self.max_segment_len)),
+                min_segment_len=int(params.get("min_segment_len", self.min_segment_len)),
+            ),
+            {
+                "speech_ratio": 0.0,
+                "threshold_used": None,
+                "params_used": {
+                    "profile": preprocessing_profile,
+                    "purpose": "asr",
+                    "attempts": [],
+                },
+                "fallbacks": ["uniform_split"],
+                "coverage_gaps": [],
+                "quality_flags": ["vad_failed", "fallback_used"],
+            },
+        )
 
     async def _transcribe_segment(
         self,
@@ -680,6 +647,7 @@ class AudioTranscriberGigaAM:
             "duration_seconds": 0.0,
             "file_size": round(os.path.getsize(audio_path) / (1024 * 1024), 2),
             "segments": [],
+            "vad_diagnostics": {},
         }
 
         try:
@@ -702,7 +670,7 @@ class AudioTranscriberGigaAM:
                 audio_duration_ms=len(audio),
                 segmentation_hints=segmentation_hints,
             )
-            chunks = await self._adaptive_split_audio(
+            chunks, vad_diagnostics = await self._adaptive_split_audio(
                 audio,
                 segmentation_params=segmentation_params,
             )
@@ -761,7 +729,8 @@ class AudioTranscriberGigaAM:
                         async with progress_lock:
                             completed[0] += 1
                             await progress_callback(completed[0], total_chunks)
-                    return out
+                    overlap_applied = slice_start < start or slice_end > end
+                    return out, overlap_applied
 
             # Создаем и запускаем задачи с ограничением
             tasks = []
@@ -776,8 +745,15 @@ class AudioTranscriberGigaAM:
             text_parts = []
             previous_text = ""
             for idx, (start, end) in enumerate(chunks):
-                seg_text = (texts[idx] or "").strip()
-                seg_text = self._trim_text_overlap(previous_text, seg_text)
+                seg_payload = texts[idx]
+                seg_text = (seg_payload[0] or "").strip()
+                overlap_applied = bool(seg_payload[1])
+                if overlap_applied:
+                    seg_text = self._trim_text_overlap(
+                        previous_text,
+                        seg_text,
+                        allow_full_trim=False,
+                    )
                 if self.lexicon_normalizer is not None:
                     seg_text = self.lexicon_normalizer.normalize_text(seg_text)
                 if not seg_text:
@@ -837,6 +813,7 @@ class AudioTranscriberGigaAM:
                     "processing_time": round(time.monotonic() - start_time, 2),
                     "duration_seconds": duration_seconds,
                     "segments": asr_segments,
+                    "vad_diagnostics": vad_diagnostics,
                 }
             )
 
@@ -876,6 +853,7 @@ class AudioTranscriberGigaAM:
             "duration_seconds": 0.0,
             "file_size": round(os.path.getsize(audio_path) / (1024 * 1024), 2),
             "segments": [],
+            "vad_diagnostics": {},
         }
 
         if not time_segments:
@@ -970,7 +948,13 @@ class AudioTranscriberGigaAM:
                                 )
                             ),
                         )
-                        text = self._trim_text_overlap(previous_text, text)
+                        overlap_applied = slice_start < sub_start or slice_end > sub_end
+                        if overlap_applied:
+                            text = self._trim_text_overlap(
+                                previous_text,
+                                text,
+                                allow_full_trim=False,
+                            )
                         if self.lexicon_normalizer is not None:
                             text = self.lexicon_normalizer.normalize_text(text)
                         if text:
@@ -1038,6 +1022,7 @@ class AudioTranscriberGigaAM:
                     "processing_time": round(time.monotonic() - start_time, 2),
                     "duration_seconds": total_duration_seconds,
                     "segments": output_segments,
+                    "vad_diagnostics": {},
                 }
             )
             self.logger.info(
@@ -1101,9 +1086,6 @@ class AudioTranscriberGigaAM:
             if hasattr(self, "model"):
                 del self.model  # Удаляем модель
                 self.model = None
-            if hasattr(self, "vad_model"):
-                del self.vad_model
-                self.vad_model = None
             if hasattr(self, "punctuation_restorer") and self.punctuation_restorer:
                 self.punctuation_restorer.close()
             # Проверяем доступность GPU напрямую

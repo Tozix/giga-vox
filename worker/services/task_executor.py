@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import os
 import platform
+import re
 import statistics
 import threading
 import time
@@ -491,6 +492,70 @@ def _channels_are_identical(
         return False
 
 
+def _normalize_words_for_preservation(text: str) -> List[str]:
+    normalized = (text or "").strip().lower().replace("ё", "е")
+    normalized = re.sub(r"[^\w\s]", " ", normalized, flags=re.UNICODE)
+    normalized = re.sub(r"\s+", " ", normalized).strip()
+    return normalized.split() if normalized else []
+
+
+def _compute_text_preservation(
+    raw_text: str,
+    assigned_segments: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    assigned_text = " ".join(
+        (seg.get("text") or "").strip() for seg in assigned_segments if seg.get("text")
+    )
+    raw_tokens = _normalize_words_for_preservation(raw_text)
+    assigned_tokens = _normalize_words_for_preservation(assigned_text)
+    return {
+        "ok": raw_tokens == assigned_tokens,
+        "raw_words": len(raw_tokens),
+        "assigned_words": len(assigned_tokens),
+        "fallback_applied": False,
+    }
+
+
+def _detect_channel_mode(audio_path: str, stereo_split_enabled: bool) -> str:
+    try:
+        import numpy as np
+
+        audio = AudioSegment.from_file(audio_path)
+    except Exception:
+        return "unknown"
+
+    if audio.channels < 2:
+        return "mono"
+    left = audio.split_to_mono()[0]
+    right = audio.split_to_mono()[1]
+    if _channels_are_identical(left, right):
+        return "stereo_identical"
+
+    # Дополнительный confidence-gate для auto split:
+    # только если каналы заметно различаются и есть перекос энергий.
+    try:
+        l_samples = np.array(left.get_array_of_samples(), dtype=np.float64)
+        r_samples = np.array(right.get_array_of_samples(), dtype=np.float64)
+        min_len = min(len(l_samples), len(r_samples))
+        if min_len < 1000:
+            return "stereo"
+
+        l = l_samples[:min_len] - np.mean(l_samples[:min_len])
+        r = r_samples[:min_len] - np.mean(r_samples[:min_len])
+        denom = np.sqrt(np.sum(l**2) * np.sum(r**2))
+        corr = float(np.sum(l * r) / denom) if denom > 0 else 1.0
+        l_energy = float(np.mean(l_samples[:min_len] ** 2))
+        r_energy = float(np.mean(r_samples[:min_len] ** 2))
+        energy_ratio = max(l_energy, r_energy) / max(min(l_energy, r_energy), 1e-9)
+    except Exception:
+        return "stereo"
+
+    if stereo_split_enabled:
+        if corr <= 0.93 and energy_ratio >= 1.20:
+            return "stereo_split_candidate"
+    return "stereo"
+
+
 def _make_transcribe_progress_cb(
     progress_callback: Optional[Callable[..., Coroutine[Any, Any, None]]],
     duration_seconds: Optional[float],
@@ -621,6 +686,8 @@ async def execute_transcription(
         normalized_text = ""
         asr_segments: List[Dict[str, Any]] = []
         duration_seconds: Optional[float] = None
+        channel_mode = "mono"
+        diarizer: Optional[SpeakerDiarizationService] = None
 
         if diarization_enabled:
             if progress_callback:
@@ -629,6 +696,14 @@ async def execute_transcription(
             use_librosa = getattr(config, "DIARIZATION_RESAMPLE", False)
             normalize_peak = getattr(config, "DIARIZATION_NORMALIZE_PEAK", False)
             preprocessing_profile = getattr(config, "PREPROCESSING_PROFILE", "minimal")
+            stereo_split_requested = bool(
+                getattr(config, "DIARIZATION_STEREO_SPLIT", False)
+                or getattr(config, "STEREO_SPLIT_AUTO_DETECT", True)
+            )
+            channel_mode = _detect_channel_mode(
+                local_file_path,
+                stereo_split_requested,
+            )
 
             (
                 common_wav_path,
@@ -654,9 +729,14 @@ async def execute_transcription(
                 diarizer = await _get_or_load_diarizer()
 
                 sem = _get_diarization_semaphore()
+                diarization_audio_path = (
+                    local_file_path
+                    if channel_mode == "stereo_split_candidate"
+                    else common_wav_path
+                )
                 with sem:
                     diarization_segments = diarizer.diarize(
-                        common_wav_path,
+                        diarization_audio_path,
                         speaker_mode=speaker_mode,
                         num_speakers=num_speakers,
                         max_speakers=max_speakers,
@@ -687,20 +767,30 @@ async def execute_transcription(
 
                 # Preload audio once for all ASR paths
                 tick("load_audio_for_asr")
-                already_prepared = _is_already_16k_mono_wav_fast(common_wav_path)
-                if already_prepared:
+                if channel_mode == "stereo_split_candidate":
                     loop = asyncio.get_event_loop()
                     preloaded_audio = await loop.run_in_executor(
-                        None, lambda: AudioSegment.from_file(common_wav_path)
+                        None,
+                        lambda: AudioSegment.from_file(local_file_path),
                     )
                     logger.info(
-                        "Audio preloaded for ASR (WAV already in 16kHz mono 16-bit)"
+                        "Audio preloaded for ASR (stereo source preserved for split)"
                     )
                 else:
-                    loop = asyncio.get_event_loop()
-                    preloaded_audio = await loop.run_in_executor(
-                        None, lambda: AudioSegment.from_file(common_wav_path)
-                    )
+                    already_prepared = _is_already_16k_mono_wav_fast(common_wav_path)
+                    if already_prepared:
+                        loop = asyncio.get_event_loop()
+                        preloaded_audio = await loop.run_in_executor(
+                            None, lambda: AudioSegment.from_file(common_wav_path)
+                        )
+                        logger.info(
+                            "Audio preloaded for ASR (WAV already in 16kHz mono 16-bit)"
+                        )
+                    else:
+                        loop = asyncio.get_event_loop()
+                        preloaded_audio = await loop.run_in_executor(
+                            None, lambda: AudioSegment.from_file(common_wav_path)
+                        )
                 load_audio_time = tock("load_audio_for_asr")
                 logger.info(f"Stage 'load_audio_for_asr': {load_audio_time:.2f}s")
 
@@ -709,8 +799,11 @@ async def execute_transcription(
                         preloaded_audio is not None and preloaded_audio.channels <= 1
                     )
                     is_stereo_split = (
-                        _has_overlapping_segments(raw_diarization_segments)
-                        and not is_mono_audio
+                        channel_mode == "stereo_split_candidate"
+                        or (
+                            _has_overlapping_segments(raw_diarization_segments)
+                            and not is_mono_audio
+                        )
                     )
                     backend_hints = diarization_debug.get("backend_hints", {})
                     selected_backend = (
@@ -749,50 +842,16 @@ async def execute_transcription(
                             turn_profile.get("short_turn_ratio", 0.0),
                             turn_profile.get("turns_per_min", 0.0),
                         )
-                    if single_long or use_asr_then_assign:
+                    if is_stereo_split:
                         pipeline_mode = "asr_first"
-                        tick("asr")
-                        result = await transcriber.transcribe(
-                            common_wav_path,
-                            punctuation_mode=punctuation_mode,
-                            progress_callback=_make_transcribe_progress_cb(
-                                progress_callback, duration_seconds, 35.0, 90.0
-                            ),
-                            preloaded_audio=preloaded_audio,
-                            segmentation_hints={
-                                "turn_profile": turn_profile,
-                                "preprocessing_profile": preprocessing_profile,
-                            },
-                        )
-                        asr_time = tock("asr")
-                        logger.info(f"Stage 'asr': {asr_time:.2f}s")
-                        raw_text = result.get("raw_text", "")
-                        normalized_text = result.get("transcriptText", "")
-                        asr_segments = result.get("segments", [])
-                        assignment_diarization = (
-                            exclusive_segments
-                            or normalized_diarization_segments
-                            or raw_diarization_segments
-                        )
-                        assigned_segments = diarizer.assign_speakers_to_asr_segments(
-                            asr_segments,
-                            assignment_diarization,
-                            split_boundaries=True,
-                        )
-                        output_variants = diarizer.build_output_variants(
-                            assigned_segments=assigned_segments,
-                            raw_text=raw_text,
-                            normalized_text=normalized_text,
-                        )
-                    elif is_stereo_split:
-                        pipeline_mode = "asr_first"
+                        channel_mode = "stereo_split"
                         tick("asr")
                         logger.info(
                             "Stereo split: транскрибация каждого канала отдельно..."
                         )
                         try:
                             result = await _transcribe_stereo_split(
-                                common_wav_path,
+                                local_file_path,
                                 transcriber,
                                 diarizer,
                                 punctuation_mode,
@@ -828,7 +887,7 @@ async def execute_transcription(
                                 progress_callback=_make_transcribe_progress_cb(
                                     progress_callback, duration_seconds, 35.0, 90.0
                                 ),
-                                preloaded_audio=preloaded_audio,
+                                preloaded_audio=None,
                                 segmentation_hints={
                                     "turn_profile": turn_profile,
                                     "preprocessing_profile": preprocessing_profile,
@@ -839,16 +898,49 @@ async def execute_transcription(
                             raw_text = result.get("raw_text", "")
                             normalized_text = result.get("transcriptText", "")
                             asr_segments = result.get("segments", [])
-                            assigned_segments = (
-                                diarizer.assign_speakers_to_asr_segments(
-                                    asr_segments, diarization_segments
-                                )
+                            assigned_segments = diarizer.assign_speakers_to_asr_segments(
+                                asr_segments, diarization_segments
                             )
                             output_variants = diarizer.build_output_variants(
                                 assigned_segments=assigned_segments,
                                 raw_text=raw_text,
                                 normalized_text=normalized_text,
                             )
+                    elif single_long or use_asr_then_assign:
+                        pipeline_mode = "asr_first"
+                        tick("asr")
+                        result = await transcriber.transcribe(
+                            common_wav_path,
+                            punctuation_mode=punctuation_mode,
+                            progress_callback=_make_transcribe_progress_cb(
+                                progress_callback, duration_seconds, 35.0, 90.0
+                            ),
+                            preloaded_audio=preloaded_audio,
+                            segmentation_hints={
+                                "turn_profile": turn_profile,
+                                "preprocessing_profile": preprocessing_profile,
+                            },
+                        )
+                        asr_time = tock("asr")
+                        logger.info(f"Stage 'asr': {asr_time:.2f}s")
+                        raw_text = result.get("raw_text", "")
+                        normalized_text = result.get("transcriptText", "")
+                        asr_segments = result.get("segments", [])
+                        assignment_diarization = (
+                            exclusive_segments
+                            or normalized_diarization_segments
+                            or raw_diarization_segments
+                        )
+                        assigned_segments = diarizer.assign_speakers_to_asr_segments(
+                            asr_segments,
+                            assignment_diarization,
+                            split_boundaries=True,
+                        )
+                        output_variants = diarizer.build_output_variants(
+                            assigned_segments=assigned_segments,
+                            raw_text=raw_text,
+                            normalized_text=normalized_text,
+                        )
                     else:
                         pipeline_mode = "diarization_first"
                         asr_min_turn_ms = int(
@@ -1009,6 +1101,31 @@ async def execute_transcription(
         role_labeler = SpeakerRoleLabeler(config)
         if assigned_segments:
             assigned_segments = role_labeler.refine_assigned_segments(assigned_segments)
+
+        preservation_segments = assigned_segments or output_variants.get("segments", [])
+        text_preservation = _compute_text_preservation(raw_text, preservation_segments)
+        guard_enabled = bool(getattr(config, "TEXT_PRESERVATION_GUARD", True))
+        if guard_enabled and not text_preservation.get("ok") and asr_segments:
+            logger.warn(
+                "Text preservation mismatch: raw_words=%s assigned_words=%s; fallback to unsplit assignment",
+                text_preservation.get("raw_words"),
+                text_preservation.get("assigned_words"),
+            )
+            if diarization_enabled and diarizer is not None and raw_diarization_segments:
+                fallback_assigned = diarizer.assign_speakers_to_asr_segments(
+                    asr_segments,
+                    raw_diarization_segments,
+                    split_boundaries=False,
+                )
+            else:
+                fallback_assigned = []
+
+            if fallback_assigned:
+                assigned_segments = role_labeler.refine_assigned_segments(fallback_assigned)
+                text_preservation = _compute_text_preservation(raw_text, assigned_segments)
+                text_preservation["fallback_applied"] = True
+
+        if assigned_segments:
             output_variants = diarizer.build_output_variants(
                 assigned_segments=assigned_segments,
                 raw_text=raw_text,
@@ -1028,6 +1145,7 @@ async def execute_transcription(
         )
 
         role_results = role_labeler.label_roles(assigned_segments, diarization_debug)
+        asr_vad_diagnostics = dict((result or {}).get("vad_diagnostics") or {})
         extended_result = {
             "raw_text": raw_text,
             "normalized_text": normalized_text,
@@ -1056,9 +1174,12 @@ async def execute_transcription(
                 "candidate_scores": candidate_scores,
                 "audio_profile": diarization_debug.get("audio_profile", {}),
                 "runtime_profile": diarization_debug.get("runtime_profile", {}),
+                "channel_mode": channel_mode,
+                "vad": asr_vad_diagnostics,
                 "fallback_reason": diarization_fallback_reason,
                 "profile": diarization_profile if diarization_enabled else None,
                 "preprocessing_profile": preprocessing_profile,
+                "text_preservation": text_preservation,
                 "exclusive_diarization_used": bool(exclusive_segments)
                 if diarization_enabled
                 else False,

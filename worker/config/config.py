@@ -229,6 +229,27 @@ class Config:
         os.getenv("PREPROCESSING_PROFILE", "minimal").strip().lower()
     )
 
+    # Единый профиль VAD: auto|minimal|telephony|poor_quality
+    VAD_PROFILE = os.getenv("VAD_PROFILE", "auto").strip().lower()
+    VAD_ADAPTIVE_ENABLED = str_to_bool(os.getenv("VAD_ADAPTIVE_ENABLED", "True"))
+    VAD_THRESHOLDS = os.getenv("VAD_THRESHOLDS", "0.50,0.40,0.30").strip()
+    VAD_MIN_COVERAGE_RATIO = float(os.getenv("VAD_MIN_COVERAGE_RATIO", "0.03"))
+    VAD_MAX_FRAGMENT_RATE = float(os.getenv("VAD_MAX_FRAGMENT_RATE", "140.0"))
+    VAD_SPEECH_PAD_MS = int(os.getenv("VAD_SPEECH_PAD_MS", "120"))
+    VAD_ENERGY_FALLBACK_ENABLED = str_to_bool(
+        os.getenv("VAD_ENERGY_FALLBACK_ENABLED", "True")
+    )
+    TELEPHONY_AUTO_DETECT = str_to_bool(os.getenv("TELEPHONY_AUTO_DETECT", "True"))
+    STEREO_SPLIT_AUTO_DETECT = str_to_bool(
+        os.getenv("STEREO_SPLIT_AUTO_DETECT", "True")
+    )
+    TEXT_PRESERVATION_GUARD = str_to_bool(
+        os.getenv("TEXT_PRESERVATION_GUARD", "True")
+    )
+    DIARIZATION_MICRO_TURN_POLICY = os.getenv(
+        "DIARIZATION_MICRO_TURN_POLICY", "merge_artifacts"
+    ).strip().lower()
+
     # Role labeling: none | generic | callcenter | medical
     # none — не назначать роли (только speaker_id).
     # generic — эвристический role labeling по статистике диалога.

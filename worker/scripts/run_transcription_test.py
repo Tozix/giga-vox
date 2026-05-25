@@ -199,6 +199,40 @@ def _print_stage_timing(stage_timing: dict):
     print(f"  {'TOTAL':25s}: {total:6.2f}s")
 
 
+def _collect_quality_warnings(diar: dict, segments: list) -> List[str]:
+    warnings_out: List[str] = []
+    audio_profile = diar.get("audio_profile") or {}
+    text_preservation = diar.get("text_preservation") or {}
+    candidate_scores = diar.get("candidate_scores") or []
+
+    speech_ratio = audio_profile.get("speech_ratio")
+    if isinstance(speech_ratio, (int, float)) and speech_ratio < 0.04:
+        warnings_out.append("low_speech_coverage")
+
+    if text_preservation and not text_preservation.get("ok", True):
+        warnings_out.append("text_loss_detected")
+
+    speakers = _count_unique_speakers(segments)
+    if segments and len(speakers) <= 1:
+        warnings_out.append("single_speaker_only")
+
+    selected = next((c for c in candidate_scores if c.get("selected")), None)
+    if selected:
+        switches = float((selected.get("metrics") or {}).get("switches_per_min", 0.0))
+        if switches > 40.0:
+            warnings_out.append("too_many_ping_pong_switches")
+
+    long_segments = 0
+    for seg in segments or []:
+        dur = float(seg.get("end", 0.0)) - float(seg.get("start", 0.0))
+        if dur > 30.0:
+            long_segments += 1
+    if long_segments > 0:
+        warnings_out.append("too_long_segments")
+
+    return warnings_out
+
+
 def main() -> None:
     args = parse_args()
     if not os.path.isfile(args.audio_path):
@@ -394,8 +428,18 @@ def main() -> None:
     print(f"  diar_segs:       {diar.get('diarization_segments_count', 0)}")
     print(f"  assigned_segs:   {diar.get('assigned_segments_count', 0)}")
     print(f"  exclusive:       {diar.get('exclusive_diarization_used', False)}")
+    print(f"  channel_mode:    {diar.get('channel_mode', '?')}")
+    vad_diag = diar.get("vad") or {}
+    if vad_diag:
+        print(
+            f"  vad:             ratio={vad_diag.get('speech_ratio', '?')} thr={vad_diag.get('threshold_used', '?')}"
+        )
     if diar.get("fallback_reason"):
         print(f"  fallback:       {diar.get('fallback_reason')[:80]}")
+
+    quality_warnings = _collect_quality_warnings(diar, segs)
+    if quality_warnings:
+        print(f"  warnings:       {', '.join(quality_warnings)}")
 
     if segs:
         speakers = _count_unique_speakers(segs)
@@ -451,6 +495,11 @@ def main() -> None:
                     "speakers": len(_count_unique_speakers(segs)),
                     "turns": len(segs),
                     "stage_timing": {k: round(v, 3) for k, v in stage_timing.items()},
+                    "text_preservation": diar.get("text_preservation", {}),
+                    "vad": diar.get("vad", {}),
+                    "audio_profile": diar.get("audio_profile", {}),
+                    "candidate_scores": diar.get("candidate_scores", []),
+                    "warnings": quality_warnings,
                     "speaker_stats": {
                         f"SPEAKER {sid}": {"turns": cnt, "dur": round(dur, 1)}
                         for sid, (cnt, dur) in _speaker_stats(segs).items()
