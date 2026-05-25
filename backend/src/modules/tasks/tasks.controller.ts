@@ -22,9 +22,9 @@ import {
   ApiResponse,
   ApiTags,
 } from '@nestjs/swagger';
+import { randomUUID } from 'crypto';
 import { diskStorage } from 'multer';
 import { extname } from 'path';
-import { v4 as uuidv4 } from 'uuid';
 import { FiltersDto } from '../../common/models/filters.dto';
 import type { AuthenticatedRequest } from '../auth/models/authenticated-request.interface';
 import { CreateTaskDto } from './models/create-task.dto';
@@ -115,7 +115,7 @@ export class TasksController {
       storage: diskStorage({
         destination: './uploads',
         filename: (req, file, cb) => {
-          const randomName = uuidv4();
+          const randomName = randomUUID();
           cb(null, `${randomName}${extname(file.originalname)}`);
         },
       }),
@@ -204,7 +204,7 @@ export class TasksController {
       storage: diskStorage({
         destination: './uploads',
         filename: (req, file, cb) => {
-          const randomName = uuidv4();
+          const randomName = randomUUID();
           cb(null, `${randomName}${extname(file.originalname)}`);
         },
       }),
@@ -223,8 +223,8 @@ export class TasksController {
       diarizationEnabled:
         dto.diarization_enabled === 'true' || dto.diarization_enabled === true,
       speakerMode: dto.speaker_mode || 'fixed_2',
-      numSpeakers: dto.num_speakers ? parseInt(dto.num_speakers) : undefined,
-      maxSpeakers: dto.max_speakers ? parseInt(dto.max_speakers) : undefined,
+      numSpeakers: dto.num_speakers ? Number(dto.num_speakers) : undefined,
+      maxSpeakers: dto.max_speakers ? Number(dto.max_speakers) : undefined,
     };
     const task = await this.tasksService.create(taskDto, tokenId, file?.path);
     return Object.assign(new TaskResponseDto(), task);

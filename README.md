@@ -48,7 +48,7 @@ Giga-Vox — это распределенная система транскри
 Скрипт параллельно запустит:
 
 - NestJS API на `http://localhost:3000` (документация Swagger:
-  `http://localhost:3000/docs`)
+  `http://localhost:3000/api/docs`)
 - React/Vite фронтенд на `http://localhost:5173`
 
 _Убедитесь, что вы предварительно настроили `.env` файлы в папках `backend` и
@@ -150,4 +150,4 @@ cp worker/.env.example worker/.env
 
 ## API Документация
 
-Swagger-документация генерируется автоматически: `http://localhost:3000/docs`
+Swagger-документация генерируется автоматически: `http://localhost:3000/api/docs`

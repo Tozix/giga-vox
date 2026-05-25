@@ -1,8 +1,8 @@
 import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { TaskStatus } from '@prisma/client';
+import { randomUUID } from 'crypto';
 import * as fs from 'fs/promises';
-import { v4 as uuidv4 } from 'uuid';
 import { FiltersDto } from '../../../common/models/filters.dto';
 import { PrismaService } from '../../../core/prisma/prisma.service';
 import { TokensService } from '../../tokens/services/tokens.service';
@@ -30,7 +30,7 @@ export class TasksService {
     tokenId: string | number | null | undefined,
     filePath?: string,
   ) {
-    const taskId = uuidv4();
+    const taskId = randomUUID();
     this.logger.log(
       `Создание задачи: ${taskId}, audioUrl=${dto.audioUrl || '-'}, filePath=${filePath || '-'}`,
     );

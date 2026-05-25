@@ -16,6 +16,7 @@ import {
   ApiResponse,
   ApiTags,
 } from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
 import type { AuthenticatedRequest } from './models/authenticated-request.interface';
 import { LoginResponseDto } from './models/login-response.dto';
 import { LoginDto } from './models/login.dto';
@@ -35,6 +36,7 @@ export class AuthController {
    * Выполняет вход администратора в систему
    */
   @Post('login')
+  @Throttle({ default: { limit: 5, ttl: 60000 } })
   @ApiOperation({
     summary: 'Вход в систему',
     description:

@@ -11,12 +11,12 @@ export interface LoginResponse {
 export interface ProfileResponse {
   username: string
   type: string
-  tokenId: number
+  tokenId: string | null
 }
 
 // Tokens
 export interface ApiToken {
-  id: number
+  id: string
   token: string
   name: string | null
   isActive: boolean
@@ -119,7 +119,7 @@ export interface TokenStatistics {
 
 // Workers
 export interface WorkerNode {
-  id: number
+  id: string
   nodeId: string
   status: 'ONLINE' | 'OFFLINE' | 'DRAINING'
   capacityCpu: number | null

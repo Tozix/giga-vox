@@ -1,6 +1,6 @@
 import { apiService } from '@/services/api'
 import type { TaskResponse } from '@/types/api'
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 
 const POLL_INTERVAL_MS = 2500
@@ -23,7 +23,7 @@ export const ActiveTasksPage = () => {
   const [tasks, setTasks] = useState<TaskResponse[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
-  const [now, setNow] = useState(Date.now())
+  const [now, setNow] = useState(() => Date.now())
   const pollingRefs = useRef<Record<string, number>>({})
 
   useEffect(() => {
@@ -31,7 +31,7 @@ export const ActiveTasksPage = () => {
     return () => clearInterval(interval)
   }, [])
 
-  const fetchActiveTasks = async () => {
+  const fetchActiveTasks = useCallback(async () => {
     try {
       const { data } = await apiService.getHistory(1, 100, ACTIVE_STATUSES)
       return data ?? []
@@ -39,9 +39,9 @@ export const ActiveTasksPage = () => {
       setError(e.response?.data?.message || 'Ошибка загрузки списка задач')
       return []
     }
-  }
+  }, [])
 
-  const startPolling = (taskId: string) => {
+  const startPolling = useCallback((taskId: string) => {
     if (pollingRefs.current[taskId]) return
     const interval = window.setInterval(async () => {
       try {
@@ -56,16 +56,16 @@ export const ActiveTasksPage = () => {
       }
     }, POLL_INTERVAL_MS)
     pollingRefs.current[taskId] = interval
-  }
+  }, [])
 
-  const loadAndPoll = async () => {
+  const loadAndPoll = useCallback(async () => {
     setError('')
     setLoading(true)
     const list = await fetchActiveTasks()
     setTasks(list)
     list.forEach((t) => startPolling(t.taskId))
     setLoading(false)
-  }
+  }, [fetchActiveTasks, startPolling])
 
   useEffect(() => {
     loadAndPoll()
@@ -73,7 +73,7 @@ export const ActiveTasksPage = () => {
       Object.values(pollingRefs.current).forEach(window.clearInterval)
       pollingRefs.current = {}
     }
-  }, [])
+  }, [loadAndPoll])
 
   const hasActive = tasks.some((t) => t.status === 'PENDING' || t.status === 'PROCESSING')
   const completedCount = tasks.filter((t) => t.status === 'COMPLETED' || t.status === 'FAILED').length

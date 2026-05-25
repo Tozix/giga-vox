@@ -16,7 +16,7 @@ import dayjs from 'dayjs'
 
 export const StatisticsPage = () => {
   const [tokens, setTokens] = useState<ApiToken[]>([])
-  const [selectedTokenId, setSelectedTokenId] = useState<number | null>(null)
+  const [selectedTokenId, setSelectedTokenId] = useState<string | null>(null)
   const [tokenStats, setTokenStats] = useState<TokenStatistics | null>(null)
   const [globalStats, setGlobalStats] = useState<TaskStatsResponse | null>(null)
   const [loading, setLoading] = useState(true)
@@ -121,7 +121,7 @@ export const StatisticsPage = () => {
         <label className="block text-sm font-medium text-gray-400 mb-1.5">Статистика по токену</label>
         <select
           value={selectedTokenId ?? ''}
-          onChange={(e) => setSelectedTokenId(Number(e.target.value) || null)}
+          onChange={(e) => setSelectedTokenId(e.target.value || null)}
           className="w-full sm:w-72 rounded-lg border border-gray-700 bg-gray-800 px-3.5 py-2.5 text-sm text-gray-200 focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 outline-none transition-colors"
         >
           <option value="">Выберите токен</option>

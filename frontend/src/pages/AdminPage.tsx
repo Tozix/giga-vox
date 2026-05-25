@@ -19,7 +19,7 @@ export const AdminPage = () => {
   const [editName, setEditName] = useState('')
   const [editActive, setEditActive] = useState(true)
 
-  const [copiedId, setCopiedId] = useState<number | null>(null)
+  const [copiedId, setCopiedId] = useState<string | null>(null)
 
   useEffect(() => {
     loadTokens()
@@ -85,7 +85,7 @@ export const AdminPage = () => {
     }
   }
 
-  const handleDelete = async (id: number) => {
+  const handleDelete = async (id: string) => {
     if (!confirm('Удалить этот токен? Действие необратимо.')) return
     try {
       await apiService.deleteToken(id)
@@ -95,7 +95,7 @@ export const AdminPage = () => {
     }
   }
 
-  const copy = async (text: string, id: number) => {
+  const copy = async (text: string, id: string) => {
     await navigator.clipboard.writeText(text)
     setCopiedId(id)
     setTimeout(() => setCopiedId(null), 2000)

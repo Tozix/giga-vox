@@ -93,7 +93,7 @@ export const MonitoringPage = () => {
   const [stats, setStats] = useState<MonitoringSummaryResponse['stats']>({ total: 0, pending: 0, processing: 0, completed: 0, failed: 0 })
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
-  const [now, setNow] = useState(Date.now())
+  const [now, setNow] = useState(() => Date.now())
   const [filters, setFilters] = useState<Filters>(defaultFilters)
   const [showFilters, setShowFilters] = useState(false)
   const [sortBy, setSortBy] = useState<'createdAt' | 'startedAt' | 'duration' | 'fileSize'>('createdAt')

@@ -36,8 +36,8 @@ export class AuthService {
     username: string,
     pass: string,
   ): Promise<{ username: string; type: string } | null> {
-    const adminUsername = this.config.get<string>('ADMIN_USERNAME', 'admin');
-    const adminPassword = this.config.get<string>('ADMIN_PASSWORD', 'admin');
+    const adminUsername = this.config.getOrThrow<string>('ADMIN_USERNAME');
+    const adminPassword = this.config.getOrThrow<string>('ADMIN_PASSWORD');
     if (username === adminUsername && pass === adminPassword) {
       return { username: adminUsername, type: 'admin' };
     }

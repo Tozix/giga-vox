@@ -66,7 +66,7 @@ class ApiService {
     return res.data.data ?? []
   }
 
-  async getToken(id: number): Promise<ApiToken> {
+  async getToken(id: string): Promise<ApiToken> {
     const res = await this.api.get<ApiToken>(`/api/v1/admin/tokens/${id}`)
     return res.data
   }
@@ -76,16 +76,16 @@ class ApiService {
     return res.data
   }
 
-  async updateToken(id: number, data: UpdateTokenRequest): Promise<ApiToken> {
+  async updateToken(id: string, data: UpdateTokenRequest): Promise<ApiToken> {
     const res = await this.api.put<ApiToken>(`/api/v1/admin/tokens/${id}`, data)
     return res.data
   }
 
-  async deleteToken(id: number): Promise<void> {
+  async deleteToken(id: string): Promise<void> {
     await this.api.delete(`/api/v1/admin/tokens/${id}`)
   }
 
-  async getTokenStatistics(id: number): Promise<TokenStatistics> {
+  async getTokenStatistics(id: string): Promise<TokenStatistics> {
     const res = await this.api.get<TokenStatistics>(`/api/v1/admin/tokens/${id}/statistics`)
     return res.data
   }
