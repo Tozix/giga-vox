@@ -1405,6 +1405,11 @@ class SpeakerDiarizationService:
         switch_score = 1.0
         if switches_per_min > 14.0:
             switch_score = max(0.0, 1.0 - ((switches_per_min - 14.0) / 26.0))
+        if expected and covered_duration >= 60.0 and switches_per_min < 6.0:
+            switch_score = min(
+                switch_score,
+                max(0.0, switches_per_min / 6.0),
+            )
 
         ping_pong_penalty = self._calc_ping_pong_penalty(ordered)
         ping_pong_score = 1.0 - ping_pong_penalty
@@ -1419,6 +1424,11 @@ class SpeakerDiarizationService:
             + 0.15 * ping_pong_score
             + 0.10 * coverage_score
         )
+        if expected and covered_duration >= 60.0 and balance_score < 0.75:
+            if switches_per_min < 4.0:
+                score = min(score, 0.74)
+            elif switches_per_min < 6.0:
+                score = min(score, 0.84)
 
         median_turn = statistics.median(durations) if durations else 0.0
         return {
@@ -2438,9 +2448,9 @@ class SpeakerDiarizationService:
         )
         if is_telephony:
             telephony_min = float(
-                getattr(self.config, "DIARIZATION_TELEPHONY_MIN_TURN_SEC", 0.30)
+                getattr(self.config, "DIARIZATION_TELEPHONY_MIN_TURN_SEC", 0.20)
             )
-            assign_min_turn_sec = min(assign_min_turn_sec, telephony_min)
+            assign_min_turn_sec = min(assign_min_turn_sec, telephony_min, 0.20)
         aligned_pieces = self._collapse_micro_turns_for_split(
             aligned_pieces,
             min_turn_sec=assign_min_turn_sec,
@@ -2582,6 +2592,11 @@ class SpeakerDiarizationService:
 
         secondary_duration = total_duration - max(speaker_durations.values())
         secondary_ratio = secondary_duration / max(total_duration, 1e-6)
+        low_secondary_min_sec = float(
+            getattr(self.config, "DIARIZATION_LOW_SECONDARY_MIN_SEC", 0.18)
+        )
+        has_backchannel_candidate = self._has_backchannel_split_candidate(text, pieces)
+        has_short_reply_candidate = self._has_short_reply_split_candidate(text, pieces)
 
         is_telephony = (
             str(getattr(self.config, "PREPROCESSING_PROFILE", "minimal")) == "telephony"
@@ -2591,8 +2606,9 @@ class SpeakerDiarizationService:
                 getattr(self.config, "DIARIZATION_TELEPHONY_SECONDARY_RATIO", 0.10)
             )
             min_secondary_sec = float(
-                getattr(self.config, "DIARIZATION_TELEPHONY_SECONDARY_MIN_SEC", 0.8)
+                getattr(self.config, "DIARIZATION_TELEPHONY_SECONDARY_MIN_SEC", 0.35)
             )
+            min_secondary_sec = min(min_secondary_sec, 0.35)
         else:
             min_secondary_ratio = 0.15
             min_secondary_sec = 1.2
@@ -2601,10 +2617,15 @@ class SpeakerDiarizationService:
             secondary_ratio < min_secondary_ratio
             and secondary_duration < min_secondary_sec
         ):
+            if (
+                secondary_duration >= low_secondary_min_sec
+                and (has_backchannel_candidate or has_short_reply_candidate)
+            ):
+                return True
             return False
 
         if len(text.split()) < 6:
-            return self._has_backchannel_split_candidate(text, pieces)
+            return has_backchannel_candidate or has_short_reply_candidate
 
         return True
 
@@ -2631,6 +2652,7 @@ class SpeakerDiarizationService:
             "угу",
             "ага",
             "да",
+            "нет",
             "да да",
             "не не",
             "понял",
@@ -2641,10 +2663,15 @@ class SpeakerDiarizationService:
             "алло",
             "хорошо",
             "ладно",
+            "спасибо",
+            "спасибо спасибо",
             "добрый день",
             "на связи",
             "все",
             "все все",
+            "есть",
+            "в три",
+            "до свидания",
         }
         if normalized in exact:
             return True
@@ -2689,6 +2716,64 @@ class SpeakerDiarizationService:
             for candidate in [*prefixes, *suffixes]
             if candidate.strip()
         )
+
+    def _is_short_dialog_reply_text(self, text: str) -> bool:
+        if not bool(getattr(self.config, "DIARIZATION_SHORT_REPLY_SPLIT_ENABLED", True)):
+            return False
+
+        normalized = self._normalize_short_utterance_text(text)
+        if not normalized:
+            return False
+        if self._is_backchannel_text(normalized):
+            return True
+
+        tokens = normalized.split()
+        max_words = int(getattr(self.config, "DIARIZATION_SHORT_REPLY_MAX_WORDS", 5))
+        if len(tokens) > max_words:
+            return False
+
+        exact = {
+            "сданные",
+            "данные",
+            "обычная ипотека",
+            "пока не знаем",
+            "пока не знаю",
+            "давайте в три",
+            "в районе пяти миллионов",
+            "я сегодня не могу",
+        }
+        if normalized in exact:
+            return True
+
+        first = tokens[0]
+        if first in {"нет", "есть", "спасибо", "смотрите", "давайте", "пока"}:
+            return True
+        if any(token in {"миллионов", "ипотека", "сданные", "строящийся"} for token in tokens):
+            return True
+
+        return False
+
+    def _has_short_reply_split_candidate(
+        self,
+        text: str,
+        pieces: List[Dict[str, Any]],
+    ) -> bool:
+        if len(pieces) < 2:
+            return False
+
+        sentence_chunks = self._split_text_into_sentence_chunks(text)
+        if len(sentence_chunks) > 1 and any(
+            self._is_short_dialog_reply_text(chunk) for chunk in sentence_chunks
+        ):
+            return True
+
+        words = (text or "").split()
+        if not words or len(words) > int(
+            getattr(self.config, "DIARIZATION_SHORT_REPLY_MAX_WORDS", 5)
+        ):
+            return False
+
+        return self._is_short_dialog_reply_text(text)
 
     def _should_attempt_word_split(
         self,

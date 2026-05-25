@@ -165,7 +165,7 @@ class Config:
     )
     # Telephony: минимальная длительность turn-а (сек) для телефонии (ослаблено для backchannel).
     DIARIZATION_TELEPHONY_MIN_TURN_SEC = float(
-        os.getenv("DIARIZATION_TELEPHONY_MIN_TURN_SEC", "0.30")
+        os.getenv("DIARIZATION_TELEPHONY_MIN_TURN_SEC", "0.20")
     )
     # Telephony: минимальный secondary ratio для multi-speaker split (ниже = больше split).
     DIARIZATION_TELEPHONY_SECONDARY_RATIO = float(
@@ -173,7 +173,21 @@ class Config:
     )
     # Telephony: минимальная secondary duration для multi-speaker split (сек).
     DIARIZATION_TELEPHONY_SECONDARY_MIN_SEC = float(
-        os.getenv("DIARIZATION_TELEPHONY_SECONDARY_MIN_SEC", "0.8")
+        os.getenv("DIARIZATION_TELEPHONY_SECONDARY_MIN_SEC", "0.35")
+    )
+    # Assignment: разрешать split по коротким диалоговым ответам внутри длинного ASR-сегмента.
+    DIARIZATION_SHORT_REPLY_SPLIT_ENABLED = str_to_bool(
+        os.getenv("DIARIZATION_SHORT_REPLY_SPLIT_ENABLED", "True")
+    )
+    DIARIZATION_SHORT_REPLY_MAX_WORDS = int(
+        os.getenv("DIARIZATION_SHORT_REPLY_MAX_WORDS", "5")
+    )
+    DIARIZATION_LOW_SECONDARY_MIN_SEC = float(
+        os.getenv("DIARIZATION_LOW_SECONDARY_MIN_SEC", "0.18")
+    )
+    # ASR-first лучше сохраняет короткие ответы в телефонных диалогах.
+    ASR_FIRST_FOR_TELEPHONY = str_to_bool(
+        os.getenv("ASR_FIRST_FOR_TELEPHONY", "True")
     )
     # ASR: минимальная длина сегмента для VAD в режиме телефонии (мс).
     ASR_TELEPHONY_MIN_SEGMENT_MS = int(os.getenv("ASR_TELEPHONY_MIN_SEGMENT_MS", "300"))
@@ -347,6 +361,10 @@ class Config:
     WESPEAKER_MIN_SUBSEG_SEC = float(os.getenv("WESPEAKER_MIN_SUBSEG_SEC", "0.4"))
     # WeSpeaker: размер батча для извлечения эмбеддингов
     WESPEAKER_BATCH_SIZE = int(os.getenv("WESPEAKER_BATCH_SIZE", "32"))
+    # WeSpeaker: сглаживать fixed-k кластеры, чтобы убрать sliding-window ping-pong.
+    WESPEAKER_SMOOTH_FIXED_K = str_to_bool(
+        os.getenv("WESPEAKER_SMOOTH_FIXED_K", "True")
+    )
 
     @staticmethod
     def compute_runtime_limits() -> dict:

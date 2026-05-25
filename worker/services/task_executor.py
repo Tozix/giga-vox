@@ -266,10 +266,14 @@ def _should_use_asr_first_for_backend(
     short_ratio = float(turn_profile.get("short_turn_ratio", 0.0))
     turns_per_min = float(turn_profile.get("turns_per_min", 0.0))
 
-    if backend != "senko":
-        return False
-
     if is_telephony:
+        if bool(getattr(config, "ASR_FIRST_FOR_TELEPHONY", True)):
+            return (
+                p25_turn < 2.2
+                or short_ratio >= 0.18
+                or turns_per_min >= 6.0
+                or (median_turn > 0.0 and median_turn < 4.5)
+            )
         return (
             p25_turn < 1.35
             or short_ratio >= 0.35
@@ -277,6 +281,9 @@ def _should_use_asr_first_for_backend(
             or (median_turn < 3.2 and short_ratio >= 0.28)
             or (p25_turn < 1.55 and turns_per_min >= 10.0)
         )
+
+    if backend != "senko":
+        return False
 
     # Для senko asr-first полезен на действительно дробных, частых диалогах.
     # Если сделать пороги слишком мягкими, умеренно-пошаговые звонки начинают
@@ -809,7 +816,13 @@ async def execute_transcription(
                     selected_backend = (
                         diarization_debug.get("selected_backend") or backend
                     )
-                    is_telephony = preprocessing_profile == "telephony"
+                    audio_profile = diarization_debug.get("audio_profile", {}) or {}
+                    is_telephony = preprocessing_profile == "telephony" or bool(
+                        audio_profile.get("telephony_like")
+                    )
+                    effective_preprocessing_profile = (
+                        "telephony" if is_telephony else preprocessing_profile
+                    )
                     pipeline_turn_profile = backend_hints.get("pipeline_turn_profile")
                     turn_profile = pipeline_turn_profile or _build_turn_profile(
                         raw_diarization_segments
@@ -890,7 +903,7 @@ async def execute_transcription(
                                 preloaded_audio=None,
                                 segmentation_hints={
                                     "turn_profile": turn_profile,
-                                    "preprocessing_profile": preprocessing_profile,
+                                    "preprocessing_profile": effective_preprocessing_profile,
                                 },
                             )
                             asr_time = tock("asr")
@@ -918,7 +931,7 @@ async def execute_transcription(
                             preloaded_audio=preloaded_audio,
                             segmentation_hints={
                                 "turn_profile": turn_profile,
-                                "preprocessing_profile": preprocessing_profile,
+                                "preprocessing_profile": effective_preprocessing_profile,
                             },
                         )
                         asr_time = tock("asr")
@@ -982,7 +995,7 @@ async def execute_transcription(
                             preloaded_audio=preloaded_audio,
                             segmentation_hints={
                                 "turn_profile": turn_profile,
-                                "preprocessing_profile": preprocessing_profile,
+                                "preprocessing_profile": effective_preprocessing_profile,
                             },
                         )
                         asr_time = tock("asr")

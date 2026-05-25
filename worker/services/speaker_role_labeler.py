@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 import statistics
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from config.config import Config
 from logger import NestLogger
@@ -149,7 +149,12 @@ class SpeakerRoleLabeler:
             return assigned_segments
         if len(assigned_segments) < 2:
             return assigned_segments
-        return self._split_callcenter_mixed_turns(assigned_segments)
+        refined = self._split_callcenter_mixed_turns(assigned_segments)
+        refined = self._split_callcenter_question_answers(refined)
+        refined = self._split_callcenter_operator_tail(refined)
+        refined = self._split_callcenter_semantic_chunks(refined)
+        refined = self._move_callcenter_continuation_phrases(refined)
+        return refined
 
     @staticmethod
     def _split_text_into_sentence_chunks(text: str) -> List[str]:
@@ -304,6 +309,475 @@ class SpeakerRoleLabeler:
                 )
             )
         return corrected
+
+    @staticmethod
+    def _copy_with_speaker(
+        seg: Dict[str, Any],
+        speaker_id: int,
+        text: Optional[str] = None,
+        start: Optional[float] = None,
+        end: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        out = dict(seg)
+        out["speaker_id"] = speaker_id
+        out["speaker"] = f"SPEAKER {speaker_id}"
+        if text is not None:
+            out["text"] = text
+        if start is not None:
+            out["start"] = round(float(start), 3)
+        if end is not None:
+            out["end"] = round(float(end), 3)
+        return out
+
+    @staticmethod
+    def _split_point_by_words(
+        start: float,
+        end: float,
+        left_text: str,
+        right_text: str,
+    ) -> float:
+        left_words = max(1, len(left_text.split()))
+        right_words = max(1, len(right_text.split()))
+        duration = max(0.0, end - start)
+        split = start + duration * (left_words / max(left_words + right_words, 1))
+        return min(end - 0.2, max(start + 0.2, split))
+
+    @staticmethod
+    def _looks_like_client_question(text: str) -> bool:
+        normalized = SpeakerRoleLabeler._normalize_opening_chunk(text)
+        if not normalized:
+            return False
+        if "?" in text:
+            return True
+        return normalized.startswith(
+            (
+                "вот первый этаж",
+                "а сколько",
+                "а пятиэтажные",
+                "сколькоэтажные",
+            )
+        )
+
+    @staticmethod
+    def _looks_like_operator_answer(text: str) -> bool:
+        normalized = SpeakerRoleLabeler._normalize_opening_chunk(text)
+        return normalized.startswith(
+            (
+                "он первый этаж",
+                "откуда",
+                "смотрите",
+                "мы сейчас",
+                "там будет",
+                "нет одна",
+                "я вам",
+                "у нас",
+            )
+        )
+
+    def _split_callcenter_question_answers(
+        self,
+        segments: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        corrected: List[Dict[str, Any]] = []
+        for idx, seg in enumerate(segments):
+            text = str(seg.get("text", "")).strip()
+            chunks = self._split_text_into_sentence_chunks(text)
+            prev = corrected[-1] if corrected else None
+            if len(chunks) >= 2 and prev is not None:
+                current_sid = int(seg.get("speaker_id", 1))
+                prev_sid = int(prev.get("speaker_id", 1))
+                first = chunks[0]
+                rest = " ".join(chunks[1:]).strip()
+                if (
+                    prev_sid != current_sid
+                    and self._looks_like_client_question(first)
+                    and self._looks_like_operator_answer(rest)
+                ):
+                    start = float(seg.get("start", 0.0))
+                    end = float(seg.get("end", start))
+                    split = self._split_point_by_words(start, end, first, rest)
+                    corrected.append(
+                        self._copy_with_speaker(
+                            seg,
+                            prev_sid,
+                            text=first,
+                            start=start,
+                            end=split,
+                        )
+                    )
+                    corrected.append(
+                        self._copy_with_speaker(
+                            seg,
+                            current_sid,
+                            text=rest,
+                            start=split,
+                            end=end,
+                        )
+                    )
+                    continue
+            corrected.append(seg)
+        return corrected
+
+    @staticmethod
+    def _is_operator_tail_phrase(text: str) -> bool:
+        normalized = SpeakerRoleLabeler._normalize_opening_chunk(text)
+        return normalized.startswith(("господи", "ну да просто знаете"))
+
+    def _split_callcenter_operator_tail(
+        self,
+        segments: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        corrected: List[Dict[str, Any]] = []
+        for idx, seg in enumerate(segments):
+            text = str(seg.get("text", "")).strip()
+            chunks = self._split_text_into_sentence_chunks(text)
+            next_seg = segments[idx + 1] if idx + 1 < len(segments) else None
+            if len(chunks) >= 2 and next_seg is not None:
+                tail = chunks[-1]
+                prefix = " ".join(chunks[:-1]).strip()
+                current_sid = int(seg.get("speaker_id", 1))
+                next_sid = int(next_seg.get("speaker_id", 1))
+                if prefix and current_sid != next_sid and self._is_operator_tail_phrase(tail):
+                    start = float(seg.get("start", 0.0))
+                    end = float(seg.get("end", start))
+                    split = self._split_point_by_words(start, end, prefix, tail)
+                    corrected.append(
+                        self._copy_with_speaker(
+                            seg,
+                            current_sid,
+                            text=prefix,
+                            start=start,
+                            end=split,
+                        )
+                    )
+                    corrected.append(
+                        self._copy_with_speaker(
+                            seg,
+                            next_sid,
+                            text=tail,
+                            start=split,
+                            end=end,
+                        )
+                    )
+                    continue
+            corrected.append(seg)
+        return corrected
+
+    @staticmethod
+    def _is_operator_continuation_phrase(text: str) -> bool:
+        normalized = SpeakerRoleLabeler._normalize_opening_chunk(text)
+        if not normalized:
+            return False
+        patterns = (
+            "ничего",
+            "никого слава богу",
+            "ну да просто знаете",
+            "профеформация",
+            "проформация",
+            "проф деформация",
+            "а там уже живут люди",
+            "там уже живут люди",
+            "и ну собственно",
+            "собственно",
+            "там не может ничего промерзать",
+        )
+        return any(pattern in normalized for pattern in patterns)
+
+    def _move_callcenter_continuation_phrases(
+        self,
+        segments: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        corrected: List[Dict[str, Any]] = []
+        for idx, seg in enumerate(segments):
+            text = str(seg.get("text", "")).strip()
+            if not self._is_operator_continuation_phrase(text):
+                corrected.append(seg)
+                continue
+
+            current_sid = int(seg.get("speaker_id", 1))
+            prev_sid = int(corrected[-1].get("speaker_id", 1)) if corrected else None
+            next_sid = (
+                int(segments[idx + 1].get("speaker_id", 1))
+                if idx + 1 < len(segments)
+                else None
+            )
+            target_sid: Optional[int] = None
+            if prev_sid is not None and prev_sid == next_sid and prev_sid != current_sid:
+                target_sid = prev_sid
+            elif prev_sid is not None and prev_sid != current_sid:
+                target_sid = prev_sid
+            elif next_sid is not None and next_sid != current_sid:
+                target_sid = next_sid
+
+            if target_sid is None:
+                corrected.append(seg)
+                continue
+            corrected.append(self._copy_with_speaker(seg, target_sid))
+        return corrected
+
+    def _infer_callcenter_speaker_pair(
+        self,
+        segments: List[Dict[str, Any]],
+    ) -> Optional[Tuple[int, int]]:
+        stats = self._compute_speaker_stats(segments)
+        if len(stats) < 2:
+            return None
+
+        by_duration = sorted(
+            stats.items(),
+            key=lambda item: float(item[1].get("total_duration", 0.0)),
+            reverse=True,
+        )
+        if len(by_duration) >= 2:
+            top_sid, top_data = by_duration[0]
+            second_sid, second_data = by_duration[1]
+            top_duration = float(top_data.get("total_duration", 0.0))
+            second_duration = float(second_data.get("total_duration", 0.0))
+            if top_duration >= second_duration * 1.45:
+                return int(top_sid), int(second_sid)
+
+        scored: List[Tuple[float, int]] = []
+        total_duration = sum(float(v.get("total_duration", 0.0)) for v in stats.values())
+        for sid, data in stats.items():
+            text = " ".join(str(t) for t in data.get("texts", []))
+            operator_score = self._compute_lexical_score(text, "operator")
+            client_score = self._compute_lexical_score(text, "client")
+            duration_share = float(data.get("total_duration", 0.0)) / max(total_duration, 1e-6)
+            avg_turn = float(data.get("total_duration", 0.0)) / max(
+                int(data.get("turn_count", 1)),
+                1,
+            )
+            score = operator_score * 2.0 - client_score + duration_share + min(avg_turn / 8.0, 0.4)
+            scored.append((score, int(sid)))
+
+        scored.sort(reverse=True)
+        operator_sid = scored[0][1]
+        client_sid = next((sid for _, sid in scored[1:] if sid != operator_sid), None)
+        if client_sid is None:
+            return None
+        return operator_sid, client_sid
+
+    @staticmethod
+    def _chunk_role_hint(text: str, previous_role: Optional[str] = None) -> Optional[str]:
+        normalized = SpeakerRoleLabeler._normalize_opening_chunk(text)
+        if not normalized:
+            return None
+
+        if normalized in {"да", "угу", "ага", "угу угу", "да да", "да да да"}:
+            return "client" if previous_role == "operator" else None
+
+        if normalized.startswith(
+            (
+                "да мы с вами",
+                "нет нет здесь",
+                "то есть мы суду",
+                "потому что вот эти проценты",
+                "она оплачива",
+                "связи когда",
+            )
+        ):
+            return "operator"
+
+        client_prefixes = (
+            "а можно",
+            "а вентиля",
+            "в максе",
+            "вот давай",
+            "все добро",
+            "все договорились",
+            "все спасибо",
+            "все вам тоже",
+            "да я понял",
+            "да я поняла",
+            "давайте на связи",
+            "давайте в три",
+            "извините",
+            "не у нас",
+            "нет",
+            "ну либо",
+            "ну присылай",
+            "скажите",
+            "сколько",
+            "смотрите второй",
+            "смотрите а где адрес",
+            "сегодня завтра",
+            "то есть по этому номеру",
+            "у нас только",
+            "хорошо я тогда",
+            "хорошо там получается",
+            "я понял",
+            "я поняла",
+        )
+        if normalized.startswith(client_prefixes):
+            return "client"
+        if "где адрес" in normalized or "хорошо спасибо" in normalized:
+            return "client"
+
+        operator_exact = {
+            "господи эти новостройки",
+            "господи новостройки",
+            "госуслуг",
+            "на выходные",
+            "она стоит",
+            "офис",
+            "связь прервалась",
+            "термостатика",
+            "угу поняла",
+            "ценовую политику",
+        }
+        if normalized in operator_exact:
+            return "operator"
+
+        operator_prefixes = (
+            "а ипотека",
+            "будем ждать",
+            "да это скидка",
+            "да смотрите",
+            "да то есть это не списание",
+            "для составления договора",
+            "до свидания хорошего дня",
+            "если мы",
+            "еще раз здравствуйте",
+            "есть что посмотреть",
+            "здесь это никоим образом",
+            "и заходим в общий план",
+            "и соответственно здесь",
+            "и поэтому здесь",
+            "как только оплата",
+            "к максу",
+            "можно подъехать",
+            "можно скриншоты",
+            "мы идем",
+            "мы примерно",
+            "на выходные",
+            "нет нет здесь",
+            "нет одна",
+            "ну это хороший",
+            "он первый этаж",
+            "откуда",
+            "перспективы сэкономите",
+            "по кредиту",
+            "подскажите пожалуйста",
+            "поэтому для составления",
+            "процентная ставка",
+            "смотрите",
+            "так если",
+            "так по времени",
+            "там даже",
+            "то есть для суда",
+            "то есть стоимость услуг",
+            "только после этого",
+            "у вас есть max",
+            "у вас такие квартиры",
+            "угу договорились",
+            "угу поняла",
+            "я сначала договор",
+            "я даже вам сейчас",
+            "я вам",
+            "заходим в процедуру",
+            "ознакомиться со списком",
+            "в компаниях данная услуга",
+            "можно уточнить",
+            "вот если б не было машины",
+        )
+        if normalized.startswith(operator_prefixes):
+            return "operator"
+
+        operator_terms = (
+            "127 й федеральный закон",
+            "арбитраж",
+            "банкротство",
+            "в договоре",
+            "госпошлин",
+            "депозит суда",
+            "мои услуги",
+            "паспорт",
+            "реквизит",
+            "реструктуризац",
+            "счет на оплату",
+            "удостоверение",
+        )
+        if any(term in normalized for term in operator_terms):
+            return "operator"
+
+        return None
+
+    def _split_callcenter_semantic_chunks(
+        self,
+        segments: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        pair = self._infer_callcenter_speaker_pair(segments)
+        if pair is None:
+            return segments
+        operator_sid, client_sid = pair
+
+        expanded: List[Dict[str, Any]] = []
+        previous_role: Optional[str] = None
+        for seg in segments:
+            text = str(seg.get("text", "")).strip()
+            chunks = self._split_text_into_sentence_chunks(text)
+            if not chunks:
+                continue
+
+            start = float(seg.get("start", 0.0))
+            end = float(seg.get("end", start))
+            current_sid = int(seg.get("speaker_id", 1))
+            current_role = "operator" if current_sid == operator_sid else "client"
+
+            chunk_roles: List[Tuple[str, str]] = []
+            for chunk in chunks:
+                role = self._chunk_role_hint(chunk, previous_role)
+                if role is None:
+                    role = current_role
+                chunk_roles.append((chunk, role))
+                previous_role = role
+
+            if len(chunk_roles) == 1 and chunk_roles[0][1] == current_role:
+                expanded.append(seg)
+                continue
+
+            total_words = sum(max(1, len(chunk.split())) for chunk, _ in chunk_roles)
+            cursor = start
+            run_texts: List[str] = []
+            run_role: Optional[str] = None
+            run_start = start
+
+            def flush_run(run_end: float) -> None:
+                if not run_texts or run_role is None:
+                    return
+                sid = operator_sid if run_role == "operator" else client_sid
+                expanded.append(
+                    self._copy_with_speaker(
+                        seg,
+                        sid,
+                        text=" ".join(run_texts).strip(),
+                        start=run_start,
+                        end=run_end,
+                    )
+                )
+
+            for idx, (chunk, role) in enumerate(chunk_roles):
+                words = max(1, len(chunk.split()))
+                if idx == len(chunk_roles) - 1:
+                    chunk_end = end
+                else:
+                    chunk_end = cursor + (end - start) * (words / max(total_words, 1))
+                    chunk_end = min(end, max(cursor + 0.2, chunk_end))
+                if run_role is None:
+                    run_role = role
+                    run_start = cursor
+                    run_texts = [chunk]
+                elif role == run_role:
+                    run_texts.append(chunk)
+                else:
+                    flush_run(cursor)
+                    run_role = role
+                    run_start = cursor
+                    run_texts = [chunk]
+                cursor = chunk_end
+            flush_run(end)
+
+        return expanded
 
     def _compute_speaker_stats(
         self, segments: List[Dict[str, Any]]

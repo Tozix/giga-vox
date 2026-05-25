@@ -497,6 +497,8 @@ class WeSpeakerDiarizationService:
 
         if not fixed_k:
             labels = self._median_filter_labels(labels)
+        elif bool(getattr(self.config, "WESPEAKER_SMOOTH_FIXED_K", True)):
+            labels = self._median_filter_labels(labels)
 
         return labels.astype(int)
 
@@ -586,25 +588,37 @@ class WeSpeakerDiarizationService:
         seg_start = subsegments[0][0]
         seg_end = subsegments[0][1]
         current_vad = subsegments[0][2]
+        prev_start = subsegments[0][0]
+        prev_end = subsegments[0][1]
 
         for i in range(1, len(labels)):
             label = int(labels[i])
             pos_start, pos_end, vad_idx = subsegments[i]
 
             if vad_idx != current_vad or label != current_label:
-                if seg_end - seg_start >= 0.15:
+                if vad_idx == current_vad:
+                    prev_center = (prev_start + prev_end) / 2.0
+                    curr_center = (pos_start + pos_end) / 2.0
+                    boundary = max(seg_start, min(pos_start, (prev_center + curr_center) / 2.0))
+                    boundary = min(boundary, pos_end)
+                else:
+                    boundary = max(seg_start, min(pos_start, seg_end))
+
+                if boundary - seg_start >= 0.15:
                     segments.append(
                         {
                             "speaker": f"SPEAKER_{current_label + 1:02d}",
                             "start": round(seg_start, 3),
-                            "end": round(seg_end, 3),
+                            "end": round(boundary, 3),
                         }
                     )
-                seg_start = pos_start
+                seg_start = boundary
                 current_label = label
                 current_vad = vad_idx
 
             seg_end = pos_end
+            prev_start = pos_start
+            prev_end = pos_end
 
         if seg_end - seg_start >= 0.15:
             segments.append(
