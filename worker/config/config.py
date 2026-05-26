@@ -211,20 +211,27 @@ class Config:
     )
     SENKO_WARMUP = str_to_bool(os.getenv("SENKO_WARMUP", "False"))
     # Refinement: минимальная длина сегмента (сек) для запуска refinement.
+    # 1.5 — финер дефолт для телефонии: ловит короткие интерлюции (~1с клиента
+    # внутри длинного сегмента оператора). Значение 2.5 было слишком грубым
+    # и пропускало склейки question→short-answer. Измерено на 6 ref-звонках:
+    # 1.5 → FID 0.889 vs 2.5 → 0.856 (force-senko base).
     DIARIZATION_REFINE_THRESHOLD_SEC = float(
-        os.getenv("DIARIZATION_REFINE_THRESHOLD_SEC", "2.5")
+        os.getenv("DIARIZATION_REFINE_THRESHOLD_SEC", "1.5")
     )
     # Refinement: размер sliding window (сек) для извлечения эмбеддингов.
+    # 0.5 — оптимум для 8 кГц телефонии (0.75 пропускает короткие реплики,
+    # 0.4 даёт ping-pong над-сегментацию).
     DIARIZATION_REFINE_WINDOW_SEC = float(
-        os.getenv("DIARIZATION_REFINE_WINDOW_SEC", "0.75")
+        os.getenv("DIARIZATION_REFINE_WINDOW_SEC", "0.5")
     )
     # Refinement: шаг sliding window (сек).
     DIARIZATION_REFINE_SHIFT_SEC = float(
-        os.getenv("DIARIZATION_REFINE_SHIFT_SEC", "0.25")
+        os.getenv("DIARIZATION_REFINE_SHIFT_SEC", "0.2")
     )
     # Refinement: минимальная длина подсегмента после refinement (сек).
+    # 0.3 — позволяет выделять backchannel'ы и короткие ответы ~0.4с.
     DIARIZATION_REFINE_MIN_SUBSEG_SEC = float(
-        os.getenv("DIARIZATION_REFINE_MIN_SUBSEG_SEC", "0.4")
+        os.getenv("DIARIZATION_REFINE_MIN_SUBSEG_SEC", "0.3")
     )
 
     # Выбор backend диаризации: senko | wespeaker | pyannote_rs | pyannote_audio | auto

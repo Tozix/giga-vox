@@ -266,6 +266,21 @@ def evaluate_expectation(
             "speaker": match.speaker if match else None,
         }
 
+    if kind == "absent":
+        # Inverse of "contains": the phrase MUST NOT appear in the transcript.
+        # Used to guard against ASR hallucinations / wrong substitutions
+        # (e.g. «Пиздец» вместо «везде»). Use a high threshold (~0.85) so only a
+        # confident match counts as present.
+        phrase = str(expectation["phrase"])
+        match = find_phrase(segments, phrase, threshold)
+        return {
+            "ok": match is None,
+            "type": kind,
+            "phrase": phrase,
+            "score": round(match.score, 3) if match else 0.0,
+            "speaker": match.speaker if match else None,
+        }
+
     if kind in {"same_speaker", "different_speaker", "monologue"}:
         phrases = [str(p) for p in expectation.get("phrases", [])]
         matches = [find_phrase(segments, phrase, threshold) for phrase in phrases]
