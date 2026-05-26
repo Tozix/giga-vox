@@ -117,7 +117,15 @@ class SpeakerRoleLabeler:
         self,
         assigned_segments: List[Dict[str, Any]],
         diarization_debug: Optional[Dict[str, Any]] = None,
+        voiceprint_role_hints: Optional[Dict[int, str]] = None,
     ) -> List[Dict[str, Any]]:
+        """
+        voiceprint_role_hints: detected speaker_id → role ('operator'|'client').
+        Когда передан, ИМЕЕТ ПРИОРИТЕТ над лексическими эвристиками — это
+        акустическое сравнение кластеров с зарегистрированными voiceprint'ами
+        операторов и оно надёжнее на новых компаниях, где лексика непредсказуема.
+        Без подсказок поведение прежнее (mode-based лексические правила).
+        """
         if self.mode == "none":
             return []
 
@@ -131,6 +139,26 @@ class SpeakerRoleLabeler:
                 len(speaker_stats),
             )
             return []
+
+        # Voiceprint-based роль перекрывает лексику для спикеров с уверенным
+        # акустическим матчем. Применимо к любому mode (callcenter/medical/generic).
+        if voiceprint_role_hints:
+            self.logger.info(
+                "Role labeling: применены voiceprint hints для %d спикер(ов): %s",
+                len(voiceprint_role_hints),
+                voiceprint_role_hints,
+            )
+            role_map = {int(sid): str(role) for sid, role in voiceprint_role_hints.items()}
+            # Заполнить unknown для спикеров без voiceprint-матча (если такие есть).
+            for sid in speaker_stats.keys():
+                role_map.setdefault(int(sid), "unknown")
+            return self._build_role_results(
+                assigned_segments,
+                speaker_stats,
+                role_map,
+                source="voiceprint",
+                confidence=0.95,
+            )
 
         if self.mode == "callcenter":
             roles = self._label_callcenter(assigned_segments, speaker_stats)

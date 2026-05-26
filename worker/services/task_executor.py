@@ -1157,7 +1157,45 @@ async def execute_transcription(
             else {}
         )
 
-        role_results = role_labeler.label_roles(assigned_segments, diarization_debug)
+        # Voiceprint-based role hints (опционально, gated VOICEPRINT_ENABLED).
+        # Если включено и для компании этого звонка зарегистрированы voiceprint'ы,
+        # роль operator/client определяется акустически и перекрывает лексику.
+        # Default off — никакой регрессии для компаний без voiceprint'ов.
+        voiceprint_role_hints: Optional[Dict[int, str]] = None
+        if (
+            bool(getattr(config, "VOICEPRINT_ENABLED", False))
+            and assigned_segments
+            and (raw_diarization_segments or assignment_diarization)
+        ):
+            try:
+                from services.voiceprint_service import VoiceprintService
+
+                company_id = VoiceprintService.extract_company_id(
+                    audio_url or local_file_path or file_path
+                )
+                if company_id:
+                    vp_svc = VoiceprintService(config, logger)
+                    matches = vp_svc.match_diarization(
+                        audio_path=common_wav_path or local_file_path,
+                        diarization_segments=(
+                            raw_diarization_segments or assignment_diarization
+                        ),
+                        company_id=company_id,
+                    )
+                    if matches:
+                        voiceprint_role_hints = VoiceprintService.to_role_hints(matches)
+                        if voiceprint_role_hints:
+                            logger.info(
+                                "Voiceprint hints (company=%s): %s (raw matches=%s)",
+                                company_id, voiceprint_role_hints, matches,
+                            )
+            except Exception as vp_err:  # never block pipeline on voiceprint
+                logger.warn("VoiceprintService failed (non-fatal): %s", vp_err)
+
+        role_results = role_labeler.label_roles(
+            assigned_segments, diarization_debug,
+            voiceprint_role_hints=voiceprint_role_hints,
+        )
         asr_vad_diagnostics = dict((result or {}).get("vad_diagnostics") or {})
         extended_result = {
             "raw_text": raw_text,

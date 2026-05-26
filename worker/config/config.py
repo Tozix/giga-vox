@@ -282,6 +282,24 @@ class Config:
         os.getenv("ROLE_LABELING_MIN_CONFIDENCE", "0.6")
     )
 
+    # Voiceprint enrollment операторов (см. docs/VOICEPRINT.md)
+    # Если включено и для компании есть voiceprint'ы в VOICEPRINT_DIR/<company>.json
+    # → роль operator/client определяется акустически (через wespeaker эмбеддинг),
+    # а не лексическими правилами в speaker_role_labeler.py. Default off —
+    # фича не работает, пока вы не зарегистрировали хотя бы один voiceprint
+    # через worker/scripts/enroll_operator.py.
+    VOICEPRINT_ENABLED = str_to_bool(os.getenv("VOICEPRINT_ENABLED", "False"))
+    VOICEPRINT_DIR = os.getenv("VOICEPRINT_DIR", "").strip()
+    VOICEPRINT_MATCH_THRESHOLD = float(
+        os.getenv("VOICEPRINT_MATCH_THRESHOLD", "0.7") or "0.7"
+    )
+    VOICEPRINT_MIN_SPEAKER_DURATION_SEC = float(
+        os.getenv("VOICEPRINT_MIN_SPEAKER_DURATION_SEC", "1.0") or "1.0"
+    )
+    VOICEPRINT_MAX_RANGES_PER_SPEAKER = int(
+        os.getenv("VOICEPRINT_MAX_RANGES_PER_SPEAKER", "20") or "20"
+    )
+
     # Canary rollout: процент задач (0-100), направляемых на experimental backend/profile.
     # 0 = выключено (все задачи идут на основной профиль).
     # Для A/B: установить DIARIZATION_CANARY_PCT=10, DIARIZATION_CANARY_PROFILE=accuracy_cpu

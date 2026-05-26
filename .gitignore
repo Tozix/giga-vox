@@ -143,3 +143,11 @@ vite.config.ts.timestamp-*
 .vexp
 .kilocode
 .claude
+
+
+# Voiceprint данные операторов (приватные голосовые эмбеддинги per company).
+# В репо коммитим только структуру; реальные voiceprint'ы остаются на дисках/в
+# отдельном хранилище под политикой privacy. Регистрация через
+# worker/scripts/enroll_operator.py
+worker/voiceprints/*
+!worker/voiceprints/.gitkeep
