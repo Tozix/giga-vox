@@ -132,7 +132,26 @@ DIARIZATION_AUTODETECT_TELEPHONY=false
 
 [`docker-compose.worker.yml`](../docker-compose.worker.yml) (CPU) хардкодит
 только `PYTHONUNBUFFERED=1` — диаризацию берёт из `worker/.env`. Этот файл
-**править не нужно**.
+**править не нужно** (если только не планируете включать voiceprint, см. §3.5).
+
+### 3.5. Volume для voiceprints (только если планируете включать VOICEPRINT_ENABLED)
+
+Фича voiceprint enrollment (см. [VOICEPRINT.md](VOICEPRINT.md)) хранит данные
+в `/app/voiceprints/` ВНУТРИ контейнера. Без volume mount эти данные исчезнут
+при `docker compose down` / пересборке образа. Если хотите включать voiceprint
+в проде — в **обоих** compose-файлах:
+
+```diff
+ services:
+   worker:
+     volumes:
+       - ./worker/models:/app/models
+       - ./worker/models/hf:/root/.cache/huggingface
++      - ./worker/voiceprints:/app/voiceprints
+```
+
+Если voiceprint НЕ используется (`VOICEPRINT_ENABLED=false` или не указано)
+— этот volume не нужен.
 
 ---
 
@@ -181,23 +200,27 @@ Lease-механизм у Master (~30с TTL) выдержит небольшой
 Если видите `Auto: backend=wespeaker score=0.97` (auto-роутер выбрал wespeaker) —
 значит `.env` не применился или compose-override сильнее (см. §3).
 
-### 5.2. Регрессионный gate
+### 5.2. Регрессионный gate (только если есть копия 6 ref-звонков на проде)
 
-Если в проде есть копия 6 ref-звонков (например, в обучающем датасете), прогнать:
+В контейнере:
 ```bash
-cd worker
-.venv/bin/python scripts/evaluate_diarization_quality.py \
+docker compose -f docker-compose.worker.yml exec worker python scripts/evaluate_diarization_quality.py \
   --golden test_data/diarization_golden.json --download
 ```
 Ожидаемое: `Средний best-score: 1.000` (мягкий gate, все 6 — `OK`).
 
 Строгий gate:
 ```bash
-.venv/bin/python scripts/evaluate_diarization_quality.py \
+docker compose -f docker-compose.worker.yml exec worker python scripts/evaluate_diarization_quality.py \
   --golden test_data/reports/fid/ --download
 ```
 Ожидаемое: средний FID ~0.889 (Флора — единственный «жёлтый», см.
 [DIARIZATION.md](DIARIZATION.md)).
+
+> Для локального dev те же команды без `docker compose ... exec worker`,
+> просто `cd worker && .venv/bin/python scripts/...` если есть `.venv`
+> для разработки (в проде .venv не используется — все deps стоят
+> системно через `pip install` в Dockerfile).
 
 ### 5.3. Sanity-метрики на боевом потоке
 

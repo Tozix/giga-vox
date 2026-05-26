@@ -85,31 +85,44 @@ Voiceprint enrollment решает иначе: единожды записыва
 
 ### 2. Зарегистрировать voiceprint
 
+В контейнере (прод/Docker):
+
 ```bash
-cd worker
+# Положить аудиосэмпл туда, куда смонтирован volume (см. §3 — Volume mount).
+# В дефолтном compose worker/voiceprints/ примонтирован в /app/voiceprints,
+# отдельной точки для samples нет — проще скопировать файл внутрь контейнера:
+docker compose -f docker-compose.worker.yml cp /path/to/maria-sample.mp3 worker:/tmp/maria.mp3
 
 # Один сэмпл — весь файл = речь оператора
-.venv/bin/python scripts/enroll_operator.py \
+docker compose -f docker-compose.worker.yml exec worker python scripts/enroll_operator.py \
   --company 807893f9-904e-4e10-8354-5122e8776bd1 \
   --name "Мария" \
-  --audio /path/to/maria-sample.mp3
+  --audio /tmp/maria.mp3
 
-# Несколько сэмплов — усреднение
-.venv/bin/python scripts/enroll_operator.py \
+# Несколько сэмплов — усреднение (более устойчивый voiceprint)
+docker compose -f docker-compose.worker.yml exec worker python scripts/enroll_operator.py \
   --company ... --name "Мария" \
-  --audio call1.mp3 call2.mp3 call3.wav
+  --audio /tmp/call1.mp3 /tmp/call2.mp3 /tmp/call3.wav
 
 # Вырезать только нужный интервал
-.venv/bin/python scripts/enroll_operator.py \
+docker compose -f docker-compose.worker.yml exec worker python scripts/enroll_operator.py \
   --company ... --name "Иван" \
-  --audio call.mp3 --range 5.0 25.0
+  --audio /tmp/call.mp3 --range 5.0 25.0
 
 # Посмотреть voiceprint'ы компании
-.venv/bin/python scripts/enroll_operator.py --company ... --list
+docker compose -f docker-compose.worker.yml exec worker python scripts/enroll_operator.py \
+  --company ... --list
 
 # Удалить voiceprint
-.venv/bin/python scripts/enroll_operator.py \
+docker compose -f docker-compose.worker.yml exec worker python scripts/enroll_operator.py \
   --company ... --name "Мария" --remove
+```
+
+Для локальной разработки (если у вас есть `worker/.venv` для dev-окружения):
+
+```bash
+cd worker
+.venv/bin/python scripts/enroll_operator.py --company ... --name "Мария" --audio ...
 ```
 
 `company_id` — это та же UUID-подобная строка, что в `audioUrl` ваших задач
@@ -117,21 +130,47 @@ cd worker
 `https://app.inovatson.ru/storage/audios/uploads/company_807893f9-904e-4e10-8354-5122e8776bd1/...mp3`
                                                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-### 3. Включить фичу в воркере
+### 3. Volume mount для voiceprints (КРИТИЧНО для прода)
+
+Текущие [`docker-compose.worker.yml`](../docker-compose.worker.yml) и
+[`docker-compose.worker.gpu.yml`](../docker-compose.worker.gpu.yml) **не
+монтируют** `worker/voiceprints/` — данные внутри контейнера потеряются при
+`docker compose down` / restart образа. Добавьте volume:
+
+```diff
+ services:
+   worker:
+     volumes:
+       - ./worker/models:/app/models
+       - ./worker/models/hf:/root/.cache/huggingface
++      - ./worker/voiceprints:/app/voiceprints
+```
+
+После этого `enroll_operator.py` пишет в `/app/voiceprints/<company_id>.json`
+внутри контейнера, что соответствует `./worker/voiceprints/<company_id>.json`
+на хосте — данные переживут любой restart.
+
+### 4. Включить фичу в воркере
 
 В `worker/.env`:
 
 ```bash
 VOICEPRINT_ENABLED=true
-VOICEPRINT_DIR=./voiceprints                 # путь до директории
+VOICEPRINT_DIR=/app/voiceprints              # путь ВНУТРИ контейнера
 VOICEPRINT_MATCH_THRESHOLD=0.7               # cosine similarity ≥ 0.7 = match
 VOICEPRINT_MIN_SPEAKER_DURATION_SEC=1.0      # игнорируем спикеров с <1с речи
 VOICEPRINT_MAX_RANGES_PER_SPEAKER=20         # верхний лимит ranges для embed
 ```
 
-Перезапустить воркер.
+Перезапустить воркер:
+```bash
+docker compose -f docker-compose.worker.yml restart worker
+```
 
-### 4. Готово — фича работает автоматически
+Для локальной разработки `VOICEPRINT_DIR` можно оставить пустым — тогда сервис
+использует `worker/voiceprints/` относительно `Config.BASE_DIR`.
+
+### 5. Готово — фича работает автоматически
 
 При каждом новом звонке:
 1. Воркер парсит `company_id` из `audioUrl`.

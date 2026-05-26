@@ -9,9 +9,9 @@
 
 ## Как добавить новую компанию/звонок
 
+**В проде (Docker):**
 ```bash
-cd worker
-.venv/bin/python scripts/add_call.py \
+docker compose -f docker-compose.worker.yml exec worker python scripts/add_call.py \
   --gate fid \
   --company "ИмяКомпании" \
   --record-id <uuid> \
@@ -22,10 +22,17 @@ cd worker
   --same "одна реплика часть 1|одна реплика часть 2"
 ```
 
+**Локально (dev, если есть `worker/.venv`):**
+```bash
+cd worker
+.venv/bin/python scripts/add_call.py --gate fid --company ... # остальные параметры аналогично
+```
+
 Файл попадёт в `worker/test_data/reports/fid/<slug>-<short>.json`. Никаких правок кода или монолитного JSON — он автоматически подхватывается:
 
 ```bash
-python scripts/evaluate_diarization_quality.py \
+# в проде
+docker compose -f docker-compose.worker.yml exec worker python scripts/evaluate_diarization_quality.py \
   --golden test_data/reports/fid/ \
   --records <uuid> --download
 ```

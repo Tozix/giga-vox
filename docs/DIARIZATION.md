@@ -60,11 +60,11 @@
 ## Как добавить новую компанию/звонок в регрессионный набор
 
 Никакой правки кода. Один JSON в [worker/test_data/reports/fid/](../worker/test_data/reports/fid/),
-автоматически подхватывается eval-скриптом:
+автоматически подхватывается eval-скриптом.
 
+**В проде (контейнер):**
 ```bash
-cd worker
-.venv/bin/python scripts/add_call.py \
+docker compose -f docker-compose.worker.yml exec worker python scripts/add_call.py \
   --gate fid --company "ИмяКомпании" --record-id <uuid> \
   --audio-url https://example.com/call.mp3 \
   --contains "фраза которая должна быть" \
@@ -73,21 +73,29 @@ cd worker
   --same "одна реплика часть 1|одна реплика часть 2"
 ```
 
+**Локальная разработка (если есть `worker/.venv`):**
+```bash
+cd worker
+.venv/bin/python scripts/add_call.py --gate fid --company ... # остальное так же
+```
+
 Детали схемы — в [worker/test_data/reports/README.md](../worker/test_data/reports/README.md).
 
 ## Прогон регрессии
 
+В проде:
 ```bash
-cd worker
-.venv/bin/python scripts/evaluate_diarization_quality.py \
+docker compose -f docker-compose.worker.yml exec worker python scripts/evaluate_diarization_quality.py \
   --golden test_data/reports/fid/ --download
 ```
 
 Или официальный gate (мягкий, фразовый, порог 0.95):
 
 ```bash
-worker/scripts/diarization_quality_gate.sh
+docker compose -f docker-compose.worker.yml exec worker bash scripts/diarization_quality_gate.sh
 ```
+
+Локально (dev) — те же команды без `docker compose ... exec worker`, через `.venv/bin/python`.
 
 ## Что было сделано в коде (универсально)
 
