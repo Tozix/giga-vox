@@ -1,0 +1,22 @@
+{
+  "company": "БФЛ ПРО",
+  "record_id": "6b0f2500-914a-4170-8b44-27aa53bc5ff9",
+  "filename": "bfl-6b0f2500.mp3",
+  "audio_url": "https://app.inovatson.ru/storage/audios/uploads/company_599f5d59-be6c-4225-bc4c-83e762eeb98b/2ce302290fc8338652afdf0dc7fd8889.mp3",
+  "expected_speakers": 2,
+  "expectations": [
+    {
+      "type": "absent",
+      "phrase": "Пиздец",
+      "threshold": 0.85
+    },
+    {
+      "type": "different_speaker",
+      "phrases": [
+        "первоначальный взнос по моим услугам",
+        "Я понял понял понял"
+      ],
+      "min_found": 2
+    }
+  ]
+}

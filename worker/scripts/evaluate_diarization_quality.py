@@ -90,6 +90,45 @@ def split_csv(value: str) -> list[str]:
 
 
 def load_golden(path: Path) -> dict[str, Any]:
+    """Загрузить golden-набор из файла или директории с per-call отчётами.
+
+    Файл: исходная схема ``{"version": ..., "records": [...]}``.
+    Директория: собирает все ``*.json`` (кроме ``meta.json``) и объединяет.
+      - Каждый файл может быть либо отдельным record-объектом
+        (``{"record_id": ..., "expectations": [...]}``), либо набором
+        ``{"records": [...]}`` (для миграции существующего golden).
+      - Опциональный ``meta.json`` задаёт ``version``/``description``.
+    Это позволяет добавлять новую запись/компанию ОДНИМ файлом в директории,
+    не редактируя единый монолитный JSON и не получая merge-конфликтов.
+    """
+    if path.is_dir():
+        records: list[dict[str, Any]] = []
+        meta: dict[str, Any] = {}
+        meta_path = path / "meta.json"
+        if meta_path.exists():
+            with meta_path.open("r", encoding="utf-8") as f:
+                meta = json.load(f)
+        for fp in sorted(path.glob("*.json")):
+            if fp.name == "meta.json":
+                continue
+            with fp.open("r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict) and isinstance(data.get("records"), list):
+                records.extend(data["records"])
+            elif isinstance(data, dict) and data.get("record_id"):
+                records.append(data)
+            else:
+                raise ValueError(
+                    f"{fp}: не похоже ни на per-call отчёт (record_id), "
+                    "ни на набор {records: [...]}"
+                )
+        return {
+            "version": meta.get("version", 1),
+            "description": meta.get(
+                "description", f"Compiled from {path}"
+            ),
+            "records": records,
+        }
     with path.open("r", encoding="utf-8") as f:
         return json.load(f)
 

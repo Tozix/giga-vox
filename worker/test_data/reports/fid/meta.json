@@ -1,0 +1,5 @@
+{
+  "version": 1,
+  "description": "Per-call fidelity reports. Add new companies/calls by dropping a new file here — no monolithic JSON edits.",
+  "format": "Each *.json is either a single record (record_id required) or {records: [...]}. See worker/scripts/add_call.py to scaffold a new file."
+}

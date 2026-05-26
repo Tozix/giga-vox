@@ -1,0 +1,30 @@
+{
+  "company": "Гордо",
+  "record_id": "d7e16ffd-1707-4305-a38c-605e92bdddd7",
+  "filename": "gordo-d7e16ffd.mp3",
+  "audio_url": "https://app.inovatson.ru/storage/audios/uploads/company_807893f9-904e-4e10-8354-5122e8776bd1/19dc8e046c2d33ecd6a5b8e5fec6ae41.mp3",
+  "expected_speakers": 2,
+  "expectations": [
+    {
+      "type": "contains",
+      "phrase": "как у вас сегодня по времени"
+    },
+    {
+      "type": "contains",
+      "phrase": "Пока не знаем"
+    },
+    {
+      "type": "different_speaker",
+      "phrases": [
+        "как у вас сегодня по времени",
+        "я сегодня не могу"
+      ],
+      "min_found": 2
+    },
+    {
+      "type": "absent",
+      "phrase": "Была к нам",
+      "threshold": 0.85
+    }
+  ]
+}

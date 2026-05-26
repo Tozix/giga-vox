@@ -1,0 +1,25 @@
+{
+  "company": "Альфа",
+  "record_id": "e18aad63-2037-4a63-b8b5-10023e7de402",
+  "filename": "alfa-e18aad63.mp3",
+  "audio_url": "https://app.inovatson.ru/storage/audios/uploads/company_1f024d7e-e19c-6444-9d11-508fd7577857/d02b71525b90554a66e2ffe05efc2f4a.mp3",
+  "expected_speakers": 2,
+  "expectations": [
+    {
+      "type": "different_speaker",
+      "phrases": [
+        "либо ипотека либо рассрочка",
+        "Угу поняла"
+      ],
+      "min_found": 2
+    },
+    {
+      "type": "different_speaker",
+      "phrases": [
+        "только на выходные",
+        "если на эту субботу"
+      ],
+      "min_found": 2
+    }
+  ]
+}

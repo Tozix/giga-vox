@@ -154,6 +154,13 @@ class SpeakerDiarizationService:
         self._last_debug_lock = threading.Lock()
         self._last_diarization_debug: Dict[str, Any] = {}
         self._last_backend_hints: Dict[str, Any] = {}
+        # Set by diarize()/_diarize_auto() from audio_profile.telephony_like so
+        # assign_speakers_to_asr_segments() applies telephony-loose split
+        # thresholds even when PREPROCESSING_PROFILE is left at 'minimal'.
+        # Without it any 8 kHz narrowband call silently keeps conservative
+        # thresholds (min_secondary_sec 1.2s) and merges short client replies
+        # into operator turns — exactly the residual failure pattern we measured.
+        self._effective_telephony: bool = False
         self._init_backend()
 
     def diarize(
@@ -171,6 +178,7 @@ class SpeakerDiarizationService:
                 max_speakers=max_speakers,
             )
         audio_profile = self._build_audio_profile(audio_path)
+        self._effective_telephony = bool(audio_profile.get("telephony_like"))
         runtime_profile = self._build_runtime_profile()
         selected_backend = self.backend
         candidate_scores: List[Dict[str, Any]] = []
@@ -425,6 +433,7 @@ class SpeakerDiarizationService:
         max_speakers: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         audio_profile = self._build_audio_profile(audio_path)
+        self._effective_telephony = bool(audio_profile.get("telephony_like"))
         runtime_profile = self._build_runtime_profile()
         candidates = self._rank_auto_candidates(audio_profile, runtime_profile)
         score_target = float(
@@ -2443,8 +2452,14 @@ class SpeakerDiarizationService:
         assign_min_turn_sec = float(
             getattr(self.config, "DIARIZATION_ASSIGN_MIN_TURN_SEC", 0.45)
         )
+        # Apply telephony-loose thresholds whenever EITHER the config says so OR
+        # the audio was auto-detected as narrowband telephony in diarize(). Without
+        # the auto-detect fallback, any 8 kHz call run under the default
+        # PREPROCESSING_PROFILE=minimal silently keeps conservative thresholds
+        # and merges short client replies into operator turns.
         is_telephony = (
             str(getattr(self.config, "PREPROCESSING_PROFILE", "minimal")) == "telephony"
+            or bool(getattr(self, "_effective_telephony", False))
         )
         if is_telephony:
             telephony_min = float(
@@ -2598,8 +2613,11 @@ class SpeakerDiarizationService:
         has_backchannel_candidate = self._has_backchannel_split_candidate(text, pieces)
         has_short_reply_candidate = self._has_short_reply_split_candidate(text, pieces)
 
+        # Mirror the auto-detect fallback used in _split_asr_segment_by_diarization
+        # so secondary-ratio thresholds also self-adapt to detected narrowband audio.
         is_telephony = (
             str(getattr(self.config, "PREPROCESSING_PROFILE", "minimal")) == "telephony"
+            or bool(getattr(self, "_effective_telephony", False))
         )
         if is_telephony:
             min_secondary_ratio = float(

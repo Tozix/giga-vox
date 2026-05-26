@@ -1,0 +1,25 @@
+{
+  "company": "Флора-фауна",
+  "record_id": "67484c23-9607-452b-a536-b79e37702900",
+  "filename": "flora-67484c23.mp3",
+  "audio_url": "https://app.inovatson.ru/storage/audios/uploads/company_1f024d7e-e18b-62d2-a12a-ab77b8ddb3af/14b0071f5773eb5a51337ce1f674c902.mp3",
+  "expected_speakers": 2,
+  "expectations": [
+    {
+      "type": "different_speaker",
+      "phrases": [
+        "Вот можно так",
+        "по этому номеру набрать"
+      ],
+      "min_found": 2
+    },
+    {
+      "type": "different_speaker",
+      "phrases": [
+        "В Максе",
+        "тоже могу отправить сообщение"
+      ],
+      "min_found": 2
+    }
+  ]
+}

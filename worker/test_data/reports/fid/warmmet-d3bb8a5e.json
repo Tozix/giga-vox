@@ -1,0 +1,22 @@
+{
+  "company": "Warmmet",
+  "record_id": "d3bb8a5e-e08d-496c-b21b-2b22d85a3f58",
+  "filename": "warmmet-d3bb8a5e.mp3",
+  "audio_url": "https://app.inovatson.ru/storage/audios/uploads/company_a37e9d19-a88f-4b95-b625-97371d368a48/bb7ade5cccb3f5cee6c18b4fc1362ab3.mp3",
+  "expected_speakers": 2,
+  "expectations": [
+    {
+      "type": "different_speaker",
+      "phrases": [
+        "будет подешевле",
+        "Угу угу"
+      ],
+      "min_found": 2
+    },
+    {
+      "type": "absent",
+      "phrase": "вентиляции",
+      "threshold": 0.9
+    }
+  ]
+}

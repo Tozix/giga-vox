@@ -1,0 +1,25 @@
+{
+  "company": "Гордо",
+  "record_id": "6183c8e9-e62d-40c7-8259-0a9f3c4dc973",
+  "filename": "gordo-6183c8e9.mp3",
+  "audio_url": "https://app.inovatson.ru/storage/audios/uploads/company_807893f9-904e-4e10-8354-5122e8776bd1/50449f0fe7bfc440298e13df4fb1b699.mp3",
+  "expected_speakers": 2,
+  "expectations": [
+    {
+      "type": "different_speaker",
+      "phrases": [
+        "первый этаж он на уровне второго",
+        "там нет коммерческой недвижимости"
+      ],
+      "min_found": 2
+    },
+    {
+      "type": "different_speaker",
+      "phrases": [
+        "сколькоэтажные девятнадцатиэтажные дома",
+        "мы сейчас смотрим с вами квартиры"
+      ],
+      "min_found": 2
+    }
+  ]
+}
