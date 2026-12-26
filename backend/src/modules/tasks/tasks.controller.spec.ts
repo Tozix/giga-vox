@@ -1,35 +1,90 @@
 import { BadRequestException } from '@nestjs/common';
+import { EventEmitter2 } from '@nestjs/event-emitter';
 import { Test, TestingModule } from '@nestjs/testing';
+import { GlobalRole } from '../../common/models/global-role.enum';
+import { ROLES_KEY } from '../../core/decorators/roles.decorator';
 import type { AuthenticatedRequest } from '../auth/models/authenticated-request.interface';
 import { TasksService } from './services/tasks.service';
 import { TasksController } from './tasks.controller';
 
 describe('TasksController', () => {
   let controller: TasksController;
-  let tasksServiceMock: { create: jest.Mock };
+  let tasksServiceMock: {
+    create: jest.Mock;
+    retryTask: jest.Mock;
+    getStatistics: jest.Mock;
+  };
 
   beforeEach(async () => {
     tasksServiceMock = {
       create: jest.fn(),
+      retryTask: jest.fn(),
+      getStatistics: jest.fn(),
     };
 
     const module: TestingModule = await Test.createTestingModule({
       controllers: [TasksController],
-      providers: [{ provide: TasksService, useValue: tasksServiceMock }],
+      providers: [
+        { provide: TasksService, useValue: tasksServiceMock },
+        { provide: EventEmitter2, useValue: new EventEmitter2() },
+      ],
     }).compile();
 
     controller = module.get<TasksController>(TasksController);
   });
 
   it('rejects transcribeFileDirect when file is missing', async () => {
-    const req = { user: { tokenId: 'tok-1' } } as AuthenticatedRequest;
+    const req = {
+      user: { tokenId: 'tok-1', username: 'client', type: 'api' },
+    } as AuthenticatedRequest;
     await expect(
-      controller.transcribeFileDirect(
-        undefined as unknown as Express.Multer.File,
-        { model: 'v4_rnnt' },
-        req,
-      ),
+      controller.transcribeFileDirect(undefined, { model: 'v4_rnnt' }, req),
     ).rejects.toThrow(BadRequestException);
     expect(tasksServiceMock.create).not.toHaveBeenCalled();
+  });
+
+  it('delegates retryTask with caller tokenId', async () => {
+    const req = {
+      user: { tokenId: 'tok-1', username: 'client', type: 'api' },
+    } as AuthenticatedRequest;
+    tasksServiceMock.retryTask.mockResolvedValue({
+      taskId: 'task-1',
+      status: 'PENDING',
+    });
+
+    const result = await controller.retryTask('task-1', req);
+
+    expect(tasksServiceMock.retryTask).toHaveBeenCalledWith('task-1', 'tok-1');
+    expect(result.taskId).toBe('task-1');
+  });
+
+  it('scopes getStats to caller tokenId for API tokens and null for admin', async () => {
+    tasksServiceMock.getStatistics.mockResolvedValue({
+      total: 3,
+      completed: 2,
+      failed: 0,
+      pending: 1,
+      processing: 0,
+    });
+
+    const apiReq = {
+      user: { tokenId: 'tok-1', username: 'client', type: 'api' },
+    } as AuthenticatedRequest;
+    await controller.getStats(apiReq);
+    expect(tasksServiceMock.getStatistics).toHaveBeenCalledWith('tok-1');
+
+    const adminReq = {
+      user: { tokenId: null, username: 'admin', type: 'admin' },
+    } as AuthenticatedRequest;
+    await controller.getStats(adminReq);
+    expect(tasksServiceMock.getStatistics).toHaveBeenCalledWith(null);
+  });
+
+  it('protects GET /monitoring with GlobalRole.ADMIN', () => {
+    const roles = Reflect.getMetadata(
+      ROLES_KEY,
+      TasksController.prototype.getMonitoringSummary,
+    ) as GlobalRole[] | undefined;
+    expect(roles).toEqual([GlobalRole.ADMIN]);
   });
 });

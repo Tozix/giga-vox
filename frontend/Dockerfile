@@ -1,13 +1,20 @@
-# Сборка фронтенда (production). Результат в /app/dist.
-# Переменные Vite берутся из frontend/.env (скопируй frontend/env.example в .env и отредактируй).
-FROM node:22.20-alpine
+# Multi-stage production build for Giga-Vox Frontend.
+# Artifacts are exposed at /app/dist for build-frontend.sh (docker cp <container>:/app/dist/. <output_dir>).
+FROM node:24-alpine AS builder
 
 WORKDIR /app
 
 COPY package*.json ./
 RUN npm ci
+
 COPY . .
 RUN npm run build
 
-# Контейнер нужен только для docker cp; не запускаем приложение
+FROM alpine:3.21 AS artifacts
+
+WORKDIR /app
+COPY --from=builder /app/dist /app/dist
+RUN chown -R nobody:nobody /app/dist
+
+USER nobody
 CMD ["true"]

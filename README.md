@@ -1,170 +1,137 @@
 # Giga-Vox
 
-Giga-Vox — это распределенная система транскрибации аудио с использованием
-моделей **GigaAM v4** (`v4_rnnt` по умолчанию, `v4_ctc`, `multilingual_v2_rnnt`;
-сохранена обратная совместимость API с `v3_*`/`v2_*`). Проект включает панель
-управления (фронтенд), управляющий сервер (мастер-нода) и независимые
-вычислительные узлы (воркеры) с поддержкой диаризации и voiceprint-распознавания
-операторов.
+Giga-Vox — распределённая **CPU-only** система транскрибации аудио на базе **GigaAM v4** (ONNX INT8 через `sherpa-onnx-go/v2`) с сегментацией Silero VAD, трёхуровневой опциональной диаризацией спикеров и акустическим сопоставлением voiceprint-профилей операторов.
 
 ## Архитектура системы
 
-Проект состоит из трех основных компонентов:
+Проект состоит из трёх независимых компонентов:
 
-1. **Master Node (NestJS 11 + PostgreSQL + Prisma 7)** — серверное приложение,
-   которое предоставляет REST API для фронтенда и принимает WebSocket-подключения
-   воркеров по Socket.IO (`/ws/node`). Мастер-нода хранит задачи в БД,
-   распределяет их между свободными воркерами и собирает статистику.
+1. **Master Node (`backend/`) — NestJS 12 + Node.js 24 + PostgreSQL 17 + Prisma 7.10.1**
+   - REST API + Swagger (`/api/docs`) с обратной совместимостью по маршрутам и legacy-алиасам моделей (`v3_*`, `v2_*` → `v4_rnnt`).
+   - Чистый WebSocket `/ws/node` (`@nestjs/platform-ws` / `ws`, JSON-конверт `{ event, data }`, нативный `ping`/`pong`, авторизация через `Authorization: Bearer <NODE_TOKEN>` и `X-Node-Id`).
+   - Стриминг прогресса и событий кластера по Server-Sent Events (`/api/v1/transcription/events` и `/api/v1/transcription/task/:taskId/events`) без передачи токенов в query-параметрах.
+   - Capability-aware планировщик задач (`TaskScheduler`), аудит-события `TaskEvent`, повторный запуск (`POST /api/v1/transcription/task/:taskId/retry`), автоматическая очистка временных загрузок.
 
-2. **Frontend (React 19 + Vite 7 + TailwindCSS 4)** — панель управления
-   (Dashboard) для пользователей и администраторов. Позволяет:
-   - Загружать файлы для расшифровки.
-   - Просматривать историю задач и статистику.
-   - Управлять API-токенами.
-   - Отслеживать статусы подключенных воркеров (нагрузка, ресурсы, статус
-     онлайн).
+2. **Frontend (`frontend/`) — React 19.3 + Vite 8.4 + TailwindCSS 4.3**
+   - Веб-студия транскрибации с drag-and-drop загрузкой и отправкой по URL, выбором модели/пунктуации и отображением возможностей кластера (`GET /api/v1/workers/capabilities`).
+   - Live-прогресс через fetch-SSE с fallback на поллинг, интерактивный аудиоплеер с переходом по таймкодам сегментов, просмотр текста / сегментов / диалога, поиск и экспорт (`.txt`, `.srt`, `.vtt`, `.json`).
+   - История и активные задачи с таймлайном `TaskEvent`, мониторинг воркеров (CPU/RAM/capabilities), управление API-токенами, графики статистики и встроенная API-документация.
 
-3. **Worker Nodes (Python 3.10+ + PyTorch >=2.6 + Socket.IO)** — вычислительные
-   узлы, выполняющие распознавание речи на **GigaAM v4** (`v4_rnnt`, `v4_ctc`,
-   `multilingual_v2_rnnt`), диаризацию спикеров (`senko`, `wespeaker`, `pyannote`)
-   и опциональную акустическую идентификацию операторов (`voiceprints`). Они
-   подключаются к мастер-ноде по `Socket.IO`, отчитываются о ресурсах (CPU, RAM)
-   и забирают задачи в работу. Воркеры изолированы и могут разворачиваться на
-   отдельных серверах с GPU или CPU.
+3. **Worker Nodes (`worker/`) — Go 1.26 CPU-only (`sherpa-onnx-go/v2`)**
+   - Компактный нативный Go-воркер без GPU-зависимостей: `GigaAM v4` ONNX INT8 (`v4_rnnt` по умолчанию, опционально `v4_ctc`) + Silero VAD ONNX + `ffmpeg`.
+   - Жёсткие env-управляемые лимиты ресурсов (`WORKER_MAX_CPU_CORES`, `MAX_CONCURRENT_JOBS`, `ONNX_NUM_THREADS`, `FFMPEG_THREADS`, `WORKER_MAX_MEMORY_MB`, `debug.SetMemoryLimit(75%)`, `/proc/self/statm` RSS admission control) + cgroups в Docker Compose.
+   - Трёхуровневая опциональная диаризация (по умолчанию выключена на этапе сборки, рантайма и Master) + акустический voiceprint matching (`worker/voiceprints/`).
+   - SSRF-защищённый загрузчик аудио (проверка IP после DNS-резолва против DNS-rebinding, запрет cloud metadata/link-local, allowlist хостов, лимит размера и таймауты).
 
 ## Требования
 
-- **Docker** и **Docker Compose**
+- **Docker** и **Docker Compose** (v2+)
 - Для локальной разработки без Docker:
-  - Node.js 18+ (для бэкенда и фронтенда)
-  - Python 3.10+ (для воркеров)
-  - PostgreSQL 15+
+  - **Node.js 24+** (для `backend/` и `frontend/`)
+  - **Go 1.26+** и **CGO** + **`ffmpeg`** (для `worker/`)
+  - **PostgreSQL 17** (или 15+)
 
-## Установка и запуск
+## Быстрый старт
 
-### 1. Локальная разработка (Master + Frontend)
+### 1. Локальная разработка (Master + Frontend + опционально Go Worker)
+
+Подготовьте `.env` в `backend/` и `frontend/` (шаблоны: `backend/.env.example`, `frontend/env.example`) и запустите локальную PostgreSQL.
 
 ```bash
+# Только Master + Frontend
 ./local-run.sh
-```
 
-Скрипт параллельно запустит:
-
-- NestJS API на `http://localhost:3000` (документация Swagger:
-  `http://localhost:3000/api/docs`)
-- React/Vite фронтенд на `http://localhost:5173`
-
-_Убедитесь, что вы предварительно настроили `.env` файлы в папках `backend` и
-`frontend`, а также выполнили `npm install` и подняли локальную БД._
-
-### 2. Локальная разработка (Master + Frontend + Worker)
-
-Чтобы запустить весь стек (включая воркер) одной командой:
-
-```bash
+# Весь стек, включая локальный Go CPU-воркер
+cp worker/.env.example worker/.env
 ./local-run.sh --worker
 ```
 
-### 3. Локальный запуск Worker Node (venv)
+Доступные адреса в dev-режиме:
+- Master API: `http://localhost:3000`
+- Worker WebSocket: `ws://localhost:3000/ws/node`
+- Swagger UI: `http://localhost:3000/api/docs`
+- Frontend: `http://localhost:5173`
 
-Для тестирования воркера без Docker (из корня проекта):
+### 2. Локальный запуск Go CPU-воркера
 
 ```bash
-cp worker/.env.example worker/.env   # отредактируйте переменные
+cp worker/.env.example worker/.env   # укажите MASTER_WS_URL, NODE_TOKEN, ENVIRONMENT=development
 ./run-worker.sh
 ```
 
-Скрипт автоматически:
-
-- Создаст Python venv (`.venv`) при первом запуске
-- Установит зависимости из `requirements.txt`
-- Загрузит переменные из `.env`
-- Запустит `main.py`
-
-Необходимые переменные окружения (`worker/.env`):
-
-| Переменная            | Описание                                             | По умолчанию            |
-| --------------------- | ---------------------------------------------------- | ----------------------- |
-| `MASTER_WS_URL`       | URL мастер-ноды для WebSocket подключения            | `http://localhost:3000` |
-| `NODE_TOKEN`          | Секретный токен авторизации (совпадает с бэкендом)   | *(обязателен в prod)*   |
-| `NODE_ID`             | Уникальный идентификатор воркера                     | auto-generated          |
-| `MODEL_TYPE`          | Модель GigaAM (`v4_rnnt`, `v4_ctc`, `multilingual_v2_rnnt`) | `v4_rnnt`        |
-| `LOG_LEVEL`           | Уровень логирования                                  | `INFO`                  |
-| `VOICEPRINT_ENABLED`  | Акустическое определение роли operator/client        | `false`                 |
-
-Полный список параметров и рекомендаций для телефонии см. в [`worker/.env.example`](worker/.env.example).
-
-**Тест транскрибации без Master (диаризация и ASR):** из каталога `worker` в активированном venv:
+Скрипт проверит наличие `go` и `ffmpeg`, при первом запуске скачает модели GigaAM v4 + Silero VAD через `download-models`, соберёт Go-бинарник и запустит воркер. Для сборки с диаризацией:
 
 ```bash
-python scripts/run_transcription_test.py /path/to/audio.wav --diarization --num-speakers 2
-python scripts/run_transcription_test.py /path/to/audio.mp3 --no-diarization
+ENABLE_DIARIZATION=true ./run-worker.sh
 ```
 
-Скрипт выводит результат диаризации и предупреждение, если обнаружен один спикер вместо двух. **Похожие голоса / разное качество:** в `worker/.env` задайте `DIARIZATION_MER_COS=0.95` или `0.98` и/или `DIARIZATION_ACCURATE=true`. Если на одном файле 2 спикера, на другом 1 (при тех же настройках) — поднимите `DIARIZATION_MER_COS=0.98` (см. [senko FAQ](https://github.com/narcotic-sh/senko#known-limitations)).
-
-### 4. Запуск Master Node через Docker (Production)
-
-Перед первым запуском подготовьте конфигурацию:
+**Офлайн-тест транскрибации без Master (`transcribe-cli`):**
 
 ```bash
-cp backend/.env.example backend/.env
-# Отредактируйте backend/.env: пароли БД, JWT_SECRET, NODE_TOKEN, ADMIN_*
+cd worker
+CGO_ENABLED=1 go build -o ./transcribe-cli ./cmd/transcribe-cli
+./transcribe-cli --audio /path/to/audio.wav --models-dir ./models --json
 ```
 
-Затем:
+Утилита выводит текст, сегменты, RTF, CPU-время и пиковое потребление RSS.
+
+### 3. Production-деплой Master Node (Docker)
 
 ```bash
+cp .env.example .env
+# Обязательно задайте надёжные POSTGRES_PASSWORD, JWT_SECRET (>=24), NODE_TOKEN (>=24), ADMIN_PASSWORD (>=12)
 ./deploy-master.sh
 ```
 
-Поднимет контейнеры `master` и `db` через `docker-compose.yml` (переменные подхватываются из `backend/.env`).
+`docker-compose.yml` поднимает `master` (NestJS 12 на `node:24-alpine`, non-root) и `postgres` (`postgres:17-alpine` с `pg_isready` healthcheck). Adminer вынесен в debug-профиль:
 
-### 5. Запуск Worker Node через Docker (отдельный сервер)
+```bash
+docker compose --profile debug up -d adminer
+```
 
-Воркер ставится на **отдельной машине** и подключается к Master по URL.
+### 4. Production-деплой CPU Worker Node (Docker)
 
-Перед первым запуском:
+Воркер можно запускать на отдельном CPU-сервере — общая Docker-сеть с Master не требуется:
 
 ```bash
 cp worker/.env.example worker/.env
-# Обязательно: MASTER_WS_URL — URL твоего мастер-сервера (https://api.example.com или http://IP:3000)
-# NODE_TOKEN — такой же, как в backend/.env на мастер-ноде
-```
-
-Запуск:
-
-```bash
+# Укажите MASTER_WS_URL=wss://your-domain.com/ws/node и NODE_TOKEN (как на Master)
 ./deploy-worker.sh
 ```
 
-На сервере запускается только контейнер воркера; сеть Docker с мастером не нужна. Для CPU используется `docker-compose.worker.yml`, для GPU — `docker-compose.worker.gpu.yml`. Оба compose-файла монтируют `./worker/models:/app/models`, `./worker/models/hf:/root/.cache/huggingface` и `./worker/voiceprints:/app/voiceprints` для сохранения моделей и voiceprint-профилей операторов.
+Для включения опциональной CPU-диаризации:
+1. Соберите образ с флагом `ENABLE_DIARIZATION=true`:
+   ```bash
+   ENABLE_DIARIZATION=true docker compose -f docker-compose.worker.yml up -d --build
+   ```
+2. Включите `DIARIZATION_ENABLED=true` в `worker/.env` и `DIARIZATION_FEATURE_ENABLED=true` в `.env` на Master.
 
-## Конфигурация
+Лимиты контейнера управляются через `WORKER_DOCKER_CPUS` (по умолчанию `2.0`) и `WORKER_DOCKER_MEM_LIMIT` (по умолчанию `2048m`) в `.env` или окружении.
 
-### Master Node (`backend/.env`, шаблон — [`backend/.env.example`](backend/.env.example))
+### 5. Сборка статики Frontend + Nginx
 
-- `DATABASE_URL` — ссылка на PostgreSQL
-- `PORT` — порт API (по умолчанию `3000`)
-- `API_PUBLIC_URL` — публичный URL API (для воркеров и клиентов)
-- `JWT_SECRET` — секрет для JWT-токенов
-- `NODE_TOKEN` — токен авторизации воркеров
-- `ADMIN_USERNAME`, `ADMIN_PASSWORD` — данные локального администратора
-- `CORS_ORIGINS` — разрешённые CORS-origin'ы для HTTP и WebSocket
+```bash
+cp frontend/env.example frontend/.env
+OUTPUT_DIR=/var/www/gigavox ./build-frontend.sh
+```
 
-### Frontend (`frontend/.env`)
+Примеры конфигурации Nginx с проксированием `/ws/node` (raw WebSocket) и SSE без буферизации находятся в [`deploy/`](deploy/README.md).
 
-- `VITE_API_URL` — URL бэкенд API (по умолчанию `http://localhost:3000`)
-- `VITE_APP_TITLE` — название приложения
+## Ключевые переменные окружения
+
+| Контур | Шаблон | Основные переменные |
+| --- | --- | --- |
+| **Root / Master** | [`.env.example`](.env.example), [`backend/.env.example`](backend/.env.example) | `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, `JWT_SECRET`, `NODE_TOKEN`, `ADMIN_USERNAME`, `ADMIN_PASSWORD`, `DIARIZATION_FEATURE_ENABLED`, `API_PUBLIC_URL`, `CORS_ORIGINS` |
+| **Worker (Go CPU)** | [`worker/.env.example`](worker/.env.example) | `MASTER_WS_URL`, `NODE_TOKEN`, `NODE_ID`, `MODEL_TYPE`, `DIARIZATION_ENABLED`, `WORKER_MAX_CPU_CORES`, `MAX_CONCURRENT_JOBS`, `ONNX_NUM_THREADS`, `FFMPEG_THREADS`, `WORKER_MAX_MEMORY_MB`, `MEMORY_ADMISSION_LIMIT_PCT`, `AUDIO_URL_ALLOW_PRIVATE`, `AUDIO_URL_ALLOWED_HOSTS`, `VOICEPRINT_ENABLED`, `VOICEPRINT_DIR` |
+| **Frontend** | [`frontend/env.example`](frontend/env.example) | `VITE_API_URL`, `VITE_APP_TITLE` |
 
 ## Документация
 
 - [`docs/README.md`](docs/README.md) — общий индекс документации
-- [`docs/DIARIZATION.md`](docs/DIARIZATION.md) — настройка и регрессия качества диаризации
-- [`docs/VOICEPRINT.md`](docs/VOICEPRINT.md) — регистрация voiceprint-профилей операторов (`enroll_operator.py`)
-- [`docs/PROD_UPGRADE.md`](docs/PROD_UPGRADE.md) — чек-лист обновления продакшена
-- [`docs/RECOMMENDATIONS.md`](docs/RECOMMENDATIONS.md) — технические рекомендации и backlog
-
-## API Документация
-
-Swagger-документация генерируется автоматически: `http://localhost:3000/api/docs`
+- [`docs/DIARIZATION.md`](docs/DIARIZATION.md) — 3-уровневая опциональная диаризация, FID-датасет и правила качества
+- [`docs/VOICEPRINT.md`](docs/VOICEPRINT.md) — акустические voiceprint-профили операторов в Go-воркере
+- [`docs/PROD_UPGRADE.md`](docs/PROD_UPGRADE.md) — чек-лист обновления и миграции продакшена
+- [`docs/RECOMMENDATIONS.md`](docs/RECOMMENDATIONS.md) — статус аудита безопасности и roadmap
+- [`deploy/README.md`](deploy/README.md) — настройка Nginx (`/ws/node`, SSE) и деплой
+- [`frontend/DESIGN.md`](frontend/DESIGN.md) — дизайн-система веб-студии
+- [`AGENTS.md`](AGENTS.md) — справочник по командам, архитектуре и конвенциям проекта

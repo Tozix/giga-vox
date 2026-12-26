@@ -2,7 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import * as bcrypt from 'bcrypt';
-import { PrismaService } from '../../../core/prisma/prisma.service';
+import { timingSafeCompare } from '../../../core/utils/crypto.util';
 
 /**
  * Сервис аутентификации и работы с JWT токенами
@@ -10,7 +10,6 @@ import { PrismaService } from '../../../core/prisma/prisma.service';
 @Injectable()
 export class AuthService {
   constructor(
-    private readonly prisma: PrismaService,
     private readonly jwtService: JwtService,
     private readonly config: ConfigService,
   ) {}
@@ -31,14 +30,17 @@ export class AuthService {
 
   /**
    * Валидирует учетные данные администратора на основе конфигурации
+   * (константное по времени сравнение через crypto.timingSafeEqual)
    */
-  async validateAdmin(
+  validateAdmin(
     username: string,
     pass: string,
-  ): Promise<{ username: string; type: string } | null> {
+  ): { username: string; type: string } | null {
     const adminUsername = this.config.getOrThrow<string>('ADMIN_USERNAME');
     const adminPassword = this.config.getOrThrow<string>('ADMIN_PASSWORD');
-    if (username === adminUsername && pass === adminPassword) {
+    const usernameMatches = timingSafeCompare(username, adminUsername);
+    const passwordMatches = timingSafeCompare(pass, adminPassword);
+    if (usernameMatches && passwordMatches) {
       return { username: adminUsername, type: 'admin' };
     }
     return null;
@@ -47,12 +49,12 @@ export class AuthService {
   /**
    * Создает JWT токен для авторизованного пользователя
    */
-  async login(user: { username: string; type: string }) {
+  login(user: { username: string; type: string }): { access_token: string } {
     const payload = {
       username: user.username,
       type: user.type,
       sub: 'admin-id',
-      tokenId: null, // Администратор не привязан к конкретному API-токену по умолчанию
+      tokenId: null,
     };
     return {
       access_token: this.jwtService.sign(payload),

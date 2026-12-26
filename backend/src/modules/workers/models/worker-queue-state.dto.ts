@@ -1,4 +1,5 @@
-import { ApiProperty } from '@nestjs/swagger';
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import type { WorkerCapabilities } from './worker-capabilities.dto';
 
 /**
  * DTO состояния очереди одного воркера (из последнего heartbeat).
@@ -21,6 +22,30 @@ export class WorkerQueueStateDto {
 
   @ApiProperty({ description: 'Максимальный размер очереди ноды' })
   maxQueue: number;
+
+  @ApiPropertyOptional({
+    description: 'Возможности воркера',
+    nullable: true,
+  })
+  capabilities?: WorkerCapabilities | null;
+
+  @ApiPropertyOptional({ description: 'Потребление памяти RSS (MB)' })
+  memRssMb?: number | null;
+
+  @ApiPropertyOptional({ description: 'Процент использования памяти' })
+  memPct?: number | null;
+
+  @ApiPropertyOptional({ description: 'Лимит памяти воркера (MB)' })
+  memTotalMb?: number | null;
+
+  @ApiPropertyOptional({ description: 'Выделенные CPU-ядра' })
+  cpuCores?: number | null;
+
+  @ApiPropertyOptional({ description: 'Потоки ONNX Runtime' })
+  onnxThreads?: number | null;
+
+  @ApiPropertyOptional({ description: 'Версия воркера', nullable: true })
+  version?: string | null;
 }
 
 export class WorkersQueueStateResponseDto {

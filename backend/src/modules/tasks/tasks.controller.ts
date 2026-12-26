@@ -4,15 +4,18 @@ import {
   ClassSerializerInterceptor,
   Controller,
   Get,
+  Headers,
   Logger,
   Param,
   Post,
   Query,
   Request,
+  Res,
   UploadedFile,
   UseGuards,
   UseInterceptors,
 } from '@nestjs/common';
+import { EventEmitter2 } from '@nestjs/event-emitter';
 import { AuthGuard } from '@nestjs/passport';
 import { FileInterceptor } from '@nestjs/platform-express';
 import {
@@ -23,8 +26,23 @@ import {
   ApiResponse,
   ApiTags,
 } from '@nestjs/swagger';
+import { TaskStatus } from '@prisma/client';
+import type { Response } from 'express';
+import { createReadStream, statSync } from 'fs';
+import { extname } from 'path';
 import { FiltersDto } from '../../common/models/filters.dto';
+import { GlobalRole } from '../../common/models/global-role.enum';
+import { Roles } from '../../core/decorators/roles.decorator';
+import { RolesGuard } from '../../core/guards/roles.guard';
 import type { AuthenticatedRequest } from '../auth/models/authenticated-request.interface';
+import {
+  SSE_TASK_EVENT,
+  SSE_TASK_UPDATED,
+  SSE_WORKERS_UPDATED,
+  type SseTaskEventEnvelope,
+  type SseTaskUpdatedEnvelope,
+  type SseWorkersUpdatedData,
+} from './events/task.events';
 import { DEFAULT_ASR_MODEL } from './models/asr-models';
 import { CreateTaskDto } from './models/create-task.dto';
 import {
@@ -36,7 +54,28 @@ import { TaskResponseDto } from './models/task-response.dto';
 import { TaskStatsResponseDto } from './models/task-stats-response.dto';
 import { TasksPaginateDto } from './models/tasks-paginate.dto';
 import { TasksService } from './services/tasks.service';
-import { createAudioUploadOptions } from './utils/audio-upload';
+import {
+  AUDIO_EXTENSION_TO_MIME,
+  createAudioUploadOptions,
+} from './utils/audio-upload';
+
+const SSE_KEEPALIVE_INTERVAL_MS = 15_000;
+
+function writeSseEvent(res: Response, eventName: string, data: unknown): void {
+  if (res.writableEnded || res.destroyed) {
+    return;
+  }
+  res.write(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`);
+}
+
+function initSseResponse(res: Response): void {
+  res.status(200);
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders();
+}
 
 /**
  * Контроллер для управления задачами транскрибации
@@ -44,39 +83,25 @@ import { createAudioUploadOptions } from './utils/audio-upload';
 @ApiTags('Задачи транскрибации')
 @ApiBearerAuth()
 @Controller('api/v1/transcription')
-@UseGuards(AuthGuard('jwt'))
+@UseGuards(AuthGuard('jwt'), RolesGuard)
 @UseInterceptors(ClassSerializerInterceptor)
 export class TasksController {
   private readonly logger = new Logger(TasksController.name);
 
-  constructor(private readonly tasksService: TasksService) {}
+  constructor(
+    private readonly tasksService: TasksService,
+    private readonly eventEmitter: EventEmitter2,
+  ) {}
 
   /**
    * Создает новую задачу на транскрибацию аудиофайла или по ссылке.
-   *
-   * @example
-   * POST /api/v1/transcription/submit
-   * {
-   *   "audioUrl": "https://example.com/audio.mp3",
-   *   "model": "v4_rnnt"
-   * }
    */
   @Post('submit')
   @ApiOperation({
     summary: 'Создать задачу на транскрибацию',
     description:
-      'Основной эндпоинт для запуска процесса распознавания речи по новому стандарту API. ' +
-      'Пользователь передает аудио (либо загружая файл, либо передав ссылку audioUrl). ' +
-      'Задача ставится в очередь (статус PENDING) со всеми настройками (пунктуация, диаризация спикеров и т.д). ' +
-      'Далее свободный воркер подхватывает задачу и возвращает результаты. Требуется JWT авторизация.\n\n' +
-      '**Параметры (в формате camelCase):**\n' +
-      '- `file` (binary, опционально, если задан audioUrl): Локальный аудиофайл для загрузки.\n' +
-      '- `audioUrl` (string, опционально, если передан file): Прямая HTTP(S) ссылка на файл.\n' +
-      '- `model` (string, необязательно): Модель GigaAM v4 (`v4_rnnt` по умолчанию, `v4_ctc`, `multilingual_v2_rnnt`). Также поддерживаются legacy-модели (`v3_e2e_rnnt`, `v3_e2e_ctc`, `v3_rnnt`, `v3_ctc`, `v2_rnnt`, `v2_ctc`).\n' +
-      '- `punctuationMode` (string, необязательно): Режим пунктуации (`basic`, `pro`, `none`).\n' +
-      '- `diarizationEnabled` (boolean, необязательно): Определять ли спикеров (`true`, `false`).\n' +
-      '- `speakerMode` (string, необязательно): Настройка алгоритма спикеров (`fixed_2` или `auto`).\n' +
-      '- `numSpeakers` (number, необязательно), `maxSpeakers` (number, необязательно).',
+      'Основной эндпоинт для запуска процесса распознавания речи. ' +
+      'Принимает аудиофайл (file) или ссылку (audioUrl). Требуется JWT авторизация.',
   })
   @ApiConsumes('multipart/form-data')
   @ApiBody({
@@ -88,14 +113,12 @@ export class TasksController {
         value: {
           audioUrl: 'https://example.com/audio.mp3',
           model: DEFAULT_ASR_MODEL,
-          punctuationMode: 'pro',
-          diarizationEnabled: true,
+          punctuationMode: 'basic',
+          diarizationEnabled: false,
         },
       },
       file_example: {
         summary: 'Пример расшифровки загруженного файла',
-        description:
-          'При использовании этого варианта поле file отправляется как binary.',
         value: {
           model: 'v4_ctc',
           punctuationMode: 'basic',
@@ -108,14 +131,16 @@ export class TasksController {
     description: 'Задача успешно создана и поставлена в очередь выполнения',
     type: TaskResponseDto,
   })
-  @ApiResponse({
-    status: 401,
-    description: 'Неавторизованный запрос (отсутствует JWT)',
-  })
   @ApiResponse({ status: 400, description: 'Неверные параметры запроса' })
+  @ApiResponse({ status: 401, description: 'Неавторизованный запрос' })
+  @ApiResponse({ status: 409, description: 'Дубликат активной задачи' })
+  @ApiResponse({
+    status: 503,
+    description: 'Нет доступных воркеров с поддержкой диаризации',
+  })
   @UseInterceptors(FileInterceptor('file', createAudioUploadOptions()))
   async submitTask(
-    @UploadedFile() file: Express.Multer.File,
+    @UploadedFile() file: Express.Multer.File | undefined,
     @Body() dto: CreateTaskDto,
     @Request() req: AuthenticatedRequest,
   ): Promise<TaskResponseDto> {
@@ -125,22 +150,13 @@ export class TasksController {
   }
 
   /**
-   * Загрузка файла для транскрибации (обратная совместимость)
+   * Загрузка файла для транскрибации (обратная совместимость, snake_case)
    */
   @Post('transcribe/file')
   @ApiOperation({
     summary: 'Транскрибация файла (обратная совместимость)',
     description:
-      'Аналог /submit, но сохраняет совместимость с форматом старого Python API. ' +
-      'Принимает файл через form-data и параметры в snake_case формате. Возвращает созданную задачу (ID и статус PENDING).\n\n' +
-      '**Параметры тела запроса (form-data):**\n' +
-      '- `file` (binary, **обязательный**): Сам аудиофайл для расшифровки. Отправляется через multipart/form-data.\n' +
-      '- `model` (string, *необязательный*): Название модели GigaAM v4 (`v4_rnnt` по умолчанию, `v4_ctc`, `multilingual_v2_rnnt`; также поддерживаются legacy `v3_*`/`v2_*`).\n' +
-      '- `punctuation_mode` (string, *необязательный*): Включение восстановления пунктуации. Возможные значения: `basic` (по умолчанию), `pro`, `none`.\n' +
-      '- `diarization_enabled` (boolean, *необязательный*): Флаг для разделения текста по разным говорящим спикерам. Варианты: `true` или `false`.\n' +
-      '- `speaker_mode` (string, *необязательный*): Стратегия определения количества спикеров, если диаризация включена. Возможные значения: `fixed_2` (по умолчанию) или `auto`.\n' +
-      '- `num_speakers` (number, *необязательный*): Точное ожидаемое число спикеров. Целое число (например, 2 или 3).\n' +
-      '- `max_speakers` (number, *необязательный*): Верхний лимит максимального количества разных голосов на записи для диаризатора. Целое число.',
+      'Аналог /submit в snake_case формате. Принимает аудиофайл через multipart/form-data.',
   })
   @ApiConsumes('multipart/form-data')
   @ApiBody({
@@ -153,9 +169,14 @@ export class TasksController {
     type: TaskResponseDto,
   })
   @ApiResponse({ status: 400, description: 'Неверные параметры или файл' })
+  @ApiResponse({ status: 409, description: 'Дубликат активной задачи' })
+  @ApiResponse({
+    status: 503,
+    description: 'Нет доступных воркеров с поддержкой диаризации',
+  })
   @UseInterceptors(FileInterceptor('file', createAudioUploadOptions()))
   async transcribeFileDirect(
-    @UploadedFile() file: Express.Multer.File,
+    @UploadedFile() file: Express.Multer.File | undefined,
     @Body() dto: DirectTranscribeFileDto,
     @Request() req: AuthenticatedRequest,
   ): Promise<TaskResponseDto> {
@@ -177,22 +198,13 @@ export class TasksController {
   }
 
   /**
-   * Транскрибация по URL (обратная совместимость)
+   * Транскрибация по URL (обратная совместимость, snake_case)
    */
   @Post('transcribe/url')
   @ApiOperation({
     summary: 'Транскрибация по URL (обратная совместимость)',
     description:
-      'Создание задачи транскрибации путем передачи ссылки на аудиофайл. ' +
-      'Ожидает JSON объект с параметрами в формате snake_case. Возвращает ID и статус созданной задачи (объект TaskResponseDto).\n\n' +
-      '**Параметры тела запроса (JSON):**\n' +
-      '- `audio_url` (string, **обязательный**): Прямая открытая HTTP/HTTPS ссылка на аудиофайл для расшифровки.\n' +
-      '- `model` (string, *необязательный*): Модель GigaAM v4 (`v4_rnnt` по умолчанию, `v4_ctc`, `multilingual_v2_rnnt`; также поддерживаются legacy `v3_*`/`v2_*`).\n' +
-      '- `punctuation_mode` (string, *необязательный*): Режим расстановки знаков препинания в итоговом тексте. Значения: `basic` (по умолчанию), `pro`, `none`.\n' +
-      '- `diarization_enabled` (boolean, *необязательный*): Активация функции разделения речи по голосам спикеров. Значения: `true` или `false`.\n' +
-      '- `speaker_mode` (string, *необязательный*): Настройка алгоритма спикеров (например, режим `fixed_2` или `auto`).\n' +
-      '- `num_speakers` (number, *необязательный*): Точное количество говорящих в аудио (явно передается целочисленным значением, например 2).\n' +
-      '- `max_speakers` (number, *необязательный*): Максимально допустимое количество говорящих спикеров (целое число).',
+      'Создание задачи транскрибации по прямой HTTP/HTTPS ссылке в формате snake_case.',
   })
   @ApiBody({
     description: 'URL аудиофайла и параметры (snake_case)',
@@ -204,6 +216,11 @@ export class TasksController {
     type: TaskResponseDto,
   })
   @ApiResponse({ status: 400, description: 'Неверные параметры запроса' })
+  @ApiResponse({ status: 409, description: 'Дубликат активной задачи' })
+  @ApiResponse({
+    status: 503,
+    description: 'Нет доступных воркеров с поддержкой диаризации',
+  })
   async transcribeUrlDirect(
     @Body() dto: DirectTranscribeUrlDto,
     @Request() req: AuthenticatedRequest,
@@ -223,24 +240,306 @@ export class TasksController {
   }
 
   /**
+   * SSE-поток событий кластера (задачи текущего пользователя/админа и состояние воркеров).
+   * Авторизация строго через Authorization: Bearer <JWT>.
+   */
+  @Get('events')
+  @ApiOperation({
+    summary: 'SSE-поток событий кластера',
+    description:
+      'Поток Server-Sent Events (task.updated, task.event, workers.updated). ' +
+      'Авторизация через заголовок Authorization: Bearer <JWT>. Для API-токенов события фильтруются по tokenId.',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'text/event-stream поток событий',
+  })
+  streamClusterEvents(
+    @Request() req: AuthenticatedRequest,
+    @Res() res: Response,
+  ): void {
+    const userTokenId = req.user.tokenId;
+    initSseResponse(res);
+
+    const onTaskUpdated = (envelope: SseTaskUpdatedEnvelope): void => {
+      if (userTokenId !== null && envelope.tokenId !== userTokenId) {
+        return;
+      }
+      writeSseEvent(res, 'task.updated', envelope.data);
+    };
+
+    const onTaskEvent = (envelope: SseTaskEventEnvelope): void => {
+      if (userTokenId !== null && envelope.tokenId !== userTokenId) {
+        return;
+      }
+      writeSseEvent(res, 'task.event', envelope.data);
+    };
+
+    const onWorkersUpdated = (data: SseWorkersUpdatedData): void => {
+      writeSseEvent(res, 'workers.updated', data);
+    };
+
+    this.eventEmitter.on(SSE_TASK_UPDATED, onTaskUpdated);
+    this.eventEmitter.on(SSE_TASK_EVENT, onTaskEvent);
+    this.eventEmitter.on(SSE_WORKERS_UPDATED, onWorkersUpdated);
+
+    const keepaliveTimer = setInterval(() => {
+      if (!res.writableEnded && !res.destroyed) {
+        res.write(': keepalive\n\n');
+      }
+    }, SSE_KEEPALIVE_INTERVAL_MS);
+
+    const cleanup = (): void => {
+      clearInterval(keepaliveTimer);
+      this.eventEmitter.off(SSE_TASK_UPDATED, onTaskUpdated);
+      this.eventEmitter.off(SSE_TASK_EVENT, onTaskEvent);
+      this.eventEmitter.off(SSE_WORKERS_UPDATED, onWorkersUpdated);
+    };
+
+    req.on('close', cleanup);
+    res.on('close', cleanup);
+  }
+
+  /**
+   * SSE-поток событий конкретной задачи (автоматически закрывается после COMPLETED/FAILED).
+   */
+  @Get('task/:taskId/events')
+  @ApiOperation({
+    summary: 'SSE-поток событий конкретной задачи',
+    description:
+      'Подписка на task.updated и task.event для одной задачи. Автоматически закрывается после COMPLETED или FAILED.',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'text/event-stream поток событий задачи',
+  })
+  @ApiResponse({ status: 403, description: 'Нет доступа к задаче' })
+  @ApiResponse({ status: 404, description: 'Задача не найдена' })
+  async streamTaskEvents(
+    @Param('taskId') taskId: string,
+    @Request() req: AuthenticatedRequest,
+    @Res() res: Response,
+  ): Promise<void> {
+    const task = await this.tasksService.findOne(taskId, req.user.tokenId);
+    initSseResponse(res);
+
+    writeSseEvent(res, 'task.updated', {
+      taskId: task.taskId,
+      status: task.status,
+      progressPct: task.progressPct ?? null,
+      lastStage: task.lastStage ?? null,
+      assignedNodeId: task.assignedNodeId ?? null,
+      durationSeconds: task.durationSeconds ?? null,
+      errorMessage: task.errorMessage ?? null,
+      updatedAt: (
+        task.completedAt ??
+        task.lastHeartbeatAt ??
+        task.startedAt ??
+        task.createdAt
+      ).toISOString(),
+    });
+
+    if (
+      task.status === TaskStatus.COMPLETED ||
+      task.status === TaskStatus.FAILED
+    ) {
+      res.end();
+      return;
+    }
+
+    let cleanedUp = false;
+    let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
+
+    const cleanup = (): void => {
+      if (cleanedUp) {
+        return;
+      }
+      cleanedUp = true;
+      if (keepaliveTimer) {
+        clearInterval(keepaliveTimer);
+        keepaliveTimer = null;
+      }
+      this.eventEmitter.off(SSE_TASK_UPDATED, onTaskUpdated);
+      this.eventEmitter.off(SSE_TASK_EVENT, onTaskEvent);
+    };
+
+    const onTaskUpdated = (envelope: SseTaskUpdatedEnvelope): void => {
+      if (envelope.data.taskId !== taskId) {
+        return;
+      }
+      writeSseEvent(res, 'task.updated', envelope.data);
+      if (
+        envelope.data.status === TaskStatus.COMPLETED ||
+        envelope.data.status === TaskStatus.FAILED
+      ) {
+        cleanup();
+        if (!res.writableEnded) {
+          res.end();
+        }
+      }
+    };
+
+    const onTaskEvent = (envelope: SseTaskEventEnvelope): void => {
+      if (envelope.data.taskId !== taskId) {
+        return;
+      }
+      writeSseEvent(res, 'task.event', envelope.data);
+    };
+
+    this.eventEmitter.on(SSE_TASK_UPDATED, onTaskUpdated);
+    this.eventEmitter.on(SSE_TASK_EVENT, onTaskEvent);
+
+    keepaliveTimer = setInterval(() => {
+      if (!res.writableEnded && !res.destroyed) {
+        res.write(': keepalive\n\n');
+      }
+    }, SSE_KEEPALIVE_INTERVAL_MS);
+
+    req.on('close', cleanup);
+    res.on('close', cleanup);
+  }
+
+  /**
+   * Повторный запуск завершившейся с ошибкой задачи.
+   */
+  @Post('task/:taskId/retry')
+  @ApiOperation({
+    summary: 'Повторно запустить задачу со статусом FAILED',
+    description:
+      'Сбрасывает задачу из FAILED в PENDING при наличии audioUrl или локального файла на диске.',
+  })
+  @ApiResponse({
+    status: 201,
+    description: 'Задача возвращена в очередь PENDING',
+    type: TaskResponseDto,
+  })
+  @ApiResponse({
+    status: 400,
+    description: 'Задача не в статусе FAILED или аудиофайл недоступен',
+  })
+  @ApiResponse({ status: 403, description: 'Нет доступа к задаче' })
+  @ApiResponse({ status: 404, description: 'Задача не найдена' })
+  async retryTask(
+    @Param('taskId') taskId: string,
+    @Request() req: AuthenticatedRequest,
+  ): Promise<TaskResponseDto> {
+    const task = await this.tasksService.retryTask(taskId, req.user.tokenId);
+    return Object.assign(new TaskResponseDto(), task);
+  }
+
+  /**
+   * Стрим локального аудиофайла задачи (если он ещё не удалён с диска).
+   */
+  @Get('task/:taskId/audio')
+  @ApiOperation({
+    summary: 'Воспроизвести/скачать аудиофайл задачи',
+    description:
+      'Отдаёт локальный аудиофайл задачи с поддержкой HTTP Range, проверкой владения и защитой от path traversal.',
+  })
+  @ApiResponse({ status: 200, description: 'Аудиопоток' })
+  @ApiResponse({ status: 206, description: 'Частичный аудиопоток (Range)' })
+  @ApiResponse({ status: 403, description: 'Нет доступа к задаче' })
+  @ApiResponse({ status: 404, description: 'Задача или файл не найдены' })
+  async streamTaskAudio(
+    @Param('taskId') taskId: string,
+    @Request() req: AuthenticatedRequest,
+    @Headers('range') rangeHeader: string | undefined,
+    @Res() res: Response,
+  ): Promise<void> {
+    const filePath = await this.tasksService.getTaskAudioFilePath(
+      taskId,
+      req.user.tokenId,
+    );
+    const stat = statSync(filePath);
+    const ext = extname(filePath).toLowerCase();
+    const contentType =
+      AUDIO_EXTENSION_TO_MIME[ext] ?? 'application/octet-stream';
+
+    if (rangeHeader) {
+      const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+      if (match) {
+        const start = match[1] ? parseInt(match[1], 10) : 0;
+        const end = match[2]
+          ? Math.min(parseInt(match[2], 10), stat.size - 1)
+          : stat.size - 1;
+        if (start >= 0 && start <= end && end < stat.size) {
+          res.status(206);
+          res.set({
+            'Content-Type': contentType,
+            'Content-Range': `bytes ${start}-${end}/${stat.size}`,
+            'Accept-Ranges': 'bytes',
+            'Content-Length': String(end - start + 1),
+          });
+          this.pipeFileStreamSafely(
+            createReadStream(filePath, { start, end }),
+            filePath,
+            res,
+          );
+          return;
+        }
+      }
+    }
+
+    res.status(200);
+    res.set({
+      'Content-Type': contentType,
+      'Content-Length': String(stat.size),
+      'Accept-Ranges': 'bytes',
+    });
+    this.pipeFileStreamSafely(createReadStream(filePath), filePath, res);
+  }
+
+  private pipeFileStreamSafely(
+    fileStream: ReturnType<typeof createReadStream>,
+    filePath: string,
+    res: Response,
+  ): void {
+    fileStream.on('error', (err: NodeJS.ErrnoException) => {
+      this.logger.warn(`Ошибка чтения аудиофайла ${filePath}: ${err.message}`);
+      if (!res.headersSent) {
+        const status = err.code === 'ENOENT' ? 404 : 500;
+        res.status(status).json({
+          statusCode: status,
+          message:
+            err.code === 'ENOENT'
+              ? 'Аудиофайл уже удалён с диска'
+              : 'Ошибка чтения аудиофайла',
+        });
+      } else {
+        res.destroy();
+      }
+    });
+    res.on('close', () => {
+      if (!fileStream.destroyed) {
+        fileStream.destroy();
+      }
+    });
+    fileStream.pipe(res);
+  }
+
+  /**
    * Получает детальную информацию о конкретной задаче
    */
   @Get('task/:taskId')
   @ApiOperation({
     summary: 'Получить детали задачи',
     description:
-      'Возвращает текущее состояние (статус, прогресс в процентах, ошибки), ' +
-      'а также итоговый текст `transcriptText` (если задача выполнена) по переданному taskId.',
+      'Возвращает текущее состояние (статус, прогресс в процентах, события, ошибки), ' +
+      'а также итоговый текст `transcriptText` по переданному taskId.',
   })
   @ApiResponse({
     status: 200,
     description: 'Детальная информация о задаче с историей событий',
     type: TaskResponseDto,
   })
+  @ApiResponse({ status: 403, description: 'Нет доступа к задаче' })
   @ApiResponse({ status: 404, description: 'Задача с таким ID не найдена' })
   @ApiResponse({ status: 401, description: 'Неавторизованный запрос' })
-  async getTask(@Param('taskId') taskId: string): Promise<TaskResponseDto> {
-    const task = await this.tasksService.findOne(taskId);
+  async getTask(
+    @Param('taskId') taskId: string,
+    @Request() req: AuthenticatedRequest,
+  ): Promise<TaskResponseDto> {
+    const task = await this.tasksService.findOne(taskId, req.user.tokenId);
     return Object.assign(new TaskResponseDto(), task);
   }
 
@@ -251,8 +550,7 @@ export class TasksController {
   @ApiOperation({
     summary: 'История задач профиля',
     description:
-      'Возвращает список всех задач, запущенных текущим пользователем/токеном, с пагинацией. ' +
-      'Полезно для построения таблицы истории расшифровок в личном кабинете.',
+      'Возвращает список всех задач, запущенных текущим пользователем/токеном, с пагинацией.',
   })
   @ApiResponse({
     status: 200,
@@ -275,66 +573,68 @@ export class TasksController {
   }
 
   /**
-   * Получает общую статистику по всем задачам
+   * Получает статистику по задачам (для админа — все, для API-токена — только свои)
    */
   @Get('stats')
   @ApiOperation({
     summary: 'Общая статистика (для дашборда)',
     description:
-      'Возвращает сводные данные по всей платформе (или доступным пользователю задачам). ' +
-      'Сколько всего задач загружено, сколько в процессе, сколько успешно/с ошибкой.',
+      'Возвращает сводные данные по статусам задач: total, pending, processing, completed, failed. ' +
+      'Для API-токена возвращается статистика только по его задачам, для администратора — по всему кластеру.',
   })
   @ApiResponse({
     status: 200,
     description: 'Общее количество задач по различным статусам',
     type: TaskStatsResponseDto,
   })
-  async getStats(): Promise<TaskStatsResponseDto> {
-    const stats = await this.tasksService.getStatistics();
+  async getStats(
+    @Request() req: AuthenticatedRequest,
+  ): Promise<TaskStatsResponseDto> {
+    const stats = await this.tasksService.getStatistics(req.user.tokenId);
     return Object.assign(new TaskStatsResponseDto(), stats);
   }
 
   /**
-   * Легковесный эндпоинт для мониторинга: только активные задачи + статистика
+   * Легковесный эндпоинт для мониторинга: только активные задачи + статистика (только администратор)
    */
   @Get('monitoring')
+  @Roles(GlobalRole.ADMIN)
   @ApiOperation({
-    summary: 'Сводка для мониторинга',
+    summary: 'Сводка для мониторинга (администратор)',
     description:
-      'Возвращает активные задачи (PENDING + PROCESSING) и агрегированную статистику по статусам. ' +
-      'Оптимизирован для частого поллинга: кэшируется на 2 сек, не загружает завершённые задачи.',
+      'Возвращает активные задачи (PENDING + PROCESSING) и агрегированную статистику по статусам. Требует GlobalRole.ADMIN.',
   })
   @ApiResponse({
     status: 200,
     description: 'Активные задачи и статистика',
     type: MonitoringSummaryDto,
   })
+  @ApiResponse({ status: 403, description: 'Недостаточно прав' })
   async getMonitoringSummary(): Promise<MonitoringSummaryDto> {
     return this.tasksService.getMonitoringSummary();
   }
 
   /**
-   * Получить все задачи для мониторинга (без фильтра по токену)
+   * Получить все задачи для мониторинга (только для администраторов)
    */
   @Get('all')
+  @Roles(GlobalRole.ADMIN)
   @ApiOperation({
-    summary: 'Все задачи для мониторинга',
+    summary: 'Все задачи для мониторинга (администратор)',
     description:
-      'Возвращает все задачи в системе с пагинацией. Без фильтра по токену.',
+      'Возвращает все задачи в системе с пагинацией без фильтра по токену. Требует GlobalRole.ADMIN.',
   })
   @ApiResponse({
     status: 200,
     description: 'Список всех задач',
     type: TasksPaginateDto,
   })
+  @ApiResponse({ status: 403, description: 'Недостаточно прав' })
   async getAllTasks(@Query() filters: FiltersDto): Promise<TasksPaginateDto> {
     const { tasks, total } =
       await this.tasksService.getAllTasksForMonitoring(filters);
     return {
-      data: tasks.map((t) => ({
-        ...t,
-        tokenName: (t as any).token?.name,
-      })) as any,
+      data: tasks.map((t) => Object.assign(new TaskResponseDto(), t)),
       total,
     };
   }

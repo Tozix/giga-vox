@@ -91,6 +91,7 @@ model WorkerNode {
   activeJobs     Int        @default(0) @map("active_jobs")
   lastSeenAt     DateTime?  @map("last_seen_at")
   version        String?    @db.VarChar(50)
+  capabilities   Json?      @map("capabilities")
   isMaster       Boolean    @default(false) @map("is_master")
   registeredAt   DateTime   @default(now()) @map("registered_at")
 
@@ -106,7 +107,7 @@ model TaskEvent {
   toNode    String?           @map("to_node") @db.VarChar(255)
   reason    String?           @db.Text
   createdAt DateTime          @default(now()) @map("created_at")
-  task      TranscriptionTask @relation(fields: [taskId], references: [taskId])
+  task      TranscriptionTask @relation(fields: [taskId], references: [taskId], onDelete: Cascade)
 
   @@index([taskId])
   @@map("task_events")

@@ -51,15 +51,15 @@ export class AuthController {
     status: 401,
     description: 'Неверное имя пользователя или пароль.',
   })
-  async login(@Body() loginDto: LoginDto): Promise<LoginResponseDto> {
-    const user = await this.authService.validateAdmin(
+  login(@Body() loginDto: LoginDto): LoginResponseDto {
+    const user = this.authService.validateAdmin(
       loginDto.username,
       loginDto.password,
     );
     if (!user) {
       throw new UnauthorizedException('Неверное имя пользователя или пароль.');
     }
-    const result = await this.authService.login(user);
+    const result = this.authService.login(user);
     return Object.assign(new LoginResponseDto(), result);
   }
 
@@ -94,7 +94,7 @@ export class AuthController {
     status: 200,
     description: 'Успешный выход.',
   })
-  async logout(): Promise<{ success: boolean }> {
+  logout(): { success: boolean } {
     // Поскольку мы используем JWT (stateless), выход происходит путем
     // удаления токена на стороне клиента. На сервере мы просто возвращаем success.
     return { success: true };

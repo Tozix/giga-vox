@@ -1,21 +1,52 @@
-# Worker (CPU, базовый образ)
-# Для quality-path (pyannote.audio): установите INSTALL_PYANNOTE_AUDIO=true
-# Для speed-tier (pyannote_rs ONNX): установите INSTALL_PYANNOTE_RS=true
-# Оба backend-а опциональны; senko+wespeaker всегда доступны.
+# Giga-Vox Go CPU-only Worker (sherpa-onnx + GigaAM v4 ONNX INT8 + Silero VAD)
+#
+# By default, speaker diarization is disabled at both build time and runtime
+# to keep CPU and RAM footprint minimal.
+#
+# To build with optional CPU speaker diarization + voiceprints:
+#   ENABLE_DIARIZATION=true docker compose -f docker-compose.worker.yml build
+# and set DIARIZATION_ENABLED=true in worker/.env (and DIARIZATION_FEATURE_ENABLED=true on Master).
+#
+# Hard container cgroup limits can be configured in .env or shell environment:
+#   WORKER_DOCKER_CPUS=2.0
+#   WORKER_DOCKER_MEM_LIMIT=2048m
 services:
   worker:
     build:
       context: ./worker
       dockerfile: Dockerfile
       args:
-        INSTALL_PYANNOTE_RS: "false"
-        INSTALL_PYANNOTE_AUDIO: "false"
+        ENABLE_DIARIZATION: ${ENABLE_DIARIZATION:-false}
+        PRELOAD_MODELS: ${PRELOAD_MODELS:-true}
+        GIGAAM_V4_MODEL_URL: ${GIGAAM_V4_MODEL_URL:-}
+    cpus: ${WORKER_DOCKER_CPUS:-2.0}
+    mem_limit: ${WORKER_DOCKER_MEM_LIMIT:-2048m}
+    memswap_limit: ${WORKER_DOCKER_MEM_LIMIT:-2048m}
     env_file:
-      - ./worker/.env
+      - path: ./worker/.env
+        required: false
     environment:
-      - PYTHONUNBUFFERED=1
-    restart: always
+      - ENVIRONMENT=${ENVIRONMENT:-production}
+      - MASTER_WS_URL
+      - NODE_TOKEN
+      - NODE_ID
+      - MODEL_TYPE
+      - DIARIZATION_ENABLED
+      - WORKER_MAX_CPU_CORES
+      - MAX_CONCURRENT_JOBS
+      - ONNX_NUM_THREADS
+      - FFMPEG_THREADS
+      - WORKER_MAX_MEMORY_MB
+      - MEMORY_ADMISSION_LIMIT_PCT
+      - AUDIO_URL_ALLOW_PRIVATE
+      - AUDIO_URL_ALLOWED_HOSTS
+      - VOICEPRINT_ENABLED
+      - VOICEPRINT_DIR
+    restart: unless-stopped
     volumes:
-      - ./worker/models:/app/models
-      - ./worker/models/hf:/root/.cache/huggingface
       - ./worker/voiceprints:/app/voiceprints
+      # Optional: uncomment when building with PRELOAD_MODELS=false to persist downloaded models
+      # - worker_models:/app/models
+
+# volumes:
+#   worker_models:

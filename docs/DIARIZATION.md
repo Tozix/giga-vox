@@ -1,130 +1,79 @@
-# Диаризация и пословная точность ASR — итог расследования
+# Опциональная диаризация спикеров (CPU-only Go Worker)
 
-> Branch `ref24`. Коммиты `f5f16b6`, `e03ca19`. Измерено на 6 эталонных
-> mono 8 кГц телефонных звонках (Гордо ×2, Альфа, Warmmet, Флора, БФЛ).
+В Giga-Vox диаризация спикеров реализована по **3-уровневой opt-in модели** и по умолчанию **выключена** на всех уровнях, чтобы базовый CPU-воркер потреблял минимум RAM и CPU для быстрого распознавания речи на **GigaAM v4 ONNX INT8**.
 
-## TL;DR
+## 3 уровня управления диаризацией
 
-| Конфиг | FID strict | Δ vs baseline |
-|---|---|---|
-| baseline (`.env: BACKEND=auto`) | 0.800 | — |
-| force-senko direct | 0.856 | +0.056 |
-| **+ finer refine knobs (текущее код-default)** | **0.889** | **+0.089** |
+### Уровень 1 — Этап сборки (`worker/Dockerfile` и Go build tags)
 
-Текущий **универсальный** потолок для mono 8 кГц = **FID 0.889**. Остаток —
-~0.7-1 секундные интерлюции клиента внутри длинных сегментов оператора, где ни
-один из трёх испробованных диаризаторов (senko/wespeaker/pyannote community-1)
-не ставит границу. Это акустический предел короткой реплики на 8 кГц mono.
+- **По умолчанию (`ENABLE_DIARIZATION=false`, тег `!diarization`):**
+  - Компилируется заглушка `worker/internal/diarization/stub.go`.
+  - Модели диаризации не скачиваются и не включаются в Docker-образ.
+  - Воркер честно сообщает в `capabilities`: `diarization: false`, `diarization_build: false`, `diarization_reason: "disabled_at_build"`.
+- **Сборка с диаризацией (`ENABLE_DIARIZATION=true`, `-tags diarization`):**
+  - Компилируется реализация `worker/internal/diarization/sherpa.go` (на базе `sherpa-onnx-go/v2`: `pyannote-segmentation-3-0` ONNX + `3dspeaker` speaker embedding extractor на CPU) вместе с `worker/internal/diarization/voiceprints.go`.
+  - При `PRELOAD_MODELS=true` утилита `download-models --diarization` загружает модели сегментации и спикер-эмбеддингов в `/app/models`.
 
-## Рекомендованный live-`.env` diff
-
-Код-дефолты в [worker/config/config.py](../worker/config/config.py) уже
-оптимальны. `worker/.env` перетирает их через `load_dotenv(override=True)`,
-поэтому для применения нужно отредактировать **именно живой `.env`**:
-
-```diff
-- DIARIZATION_BACKEND=auto
-+ DIARIZATION_BACKEND=senko
-
-- DIARIZATION_REFINE_THRESHOLD_SEC=2.5
-+ DIARIZATION_REFINE_THRESHOLD_SEC=1.5
-- DIARIZATION_REFINE_WINDOW_SEC=0.75
-+ DIARIZATION_REFINE_WINDOW_SEC=0.5
-- DIARIZATION_REFINE_SHIFT_SEC=0.25
-+ DIARIZATION_REFINE_SHIFT_SEC=0.2
-- DIARIZATION_REFINE_MIN_SUBSEG_SEC=0.4
-+ DIARIZATION_REFINE_MIN_SUBSEG_SEC=0.3
-```
-
-После применения: FID на 6 ref-звонках = 0.889, БФЛ-склейка
-«первоначальный взнос → Я понял» исчезает, Гордо-d7 «Как у вас… → Я не могу»
-тоже разделяется, остальные 4 звонка без регрессий.
-
-## Универсальные принципы (что НЕ делать)
-
-1. **Не добавлять лексические правила под конкретные фразы** в
-   [speaker_role_labeler.py](../worker/services/speaker_role_labeler.py) или
-   [speaker_diarization.py](../worker/services/speaker_diarization.py). Это
-   оверфит под текущие 6 компаний; на новых не будет работать.
-2. **Не выкручивать refinement тоньше** `WINDOW=0.5`: проверено,
-   `WINDOW=0.4` даёт ping-pong над-сегментацию (FID 0.889→0.800,
-   d7/6183/Альфа регрессируют).
-3. **Не включать diarization-first** для общего случая (`ASR_FIRST_FOR_TELEPHONY=false`):
-   фрагментирует ASR на короткие чанки, GigaAM теряет качество (FID 0.800→0.767).
-4. **Не включать pyannote community-1** для mono 8 кГц без отдельных замеров:
-   на narrowband audio схлопывается в 1 спикера (FID→0.0 на Флоре).
-5. **Не делать diarization-aware ASR chunking** в текущем виде (force-split
-   ASR-чанков по диаризации): senko после refinement даёт много границ,
-   force-split → over-fragmentation → FID 0.889→0.633.
-
-## Как добавить новую компанию/звонок в регрессионный набор
-
-Никакой правки кода. Один JSON в [worker/test_data/reports/fid/](../worker/test_data/reports/fid/),
-автоматически подхватывается eval-скриптом.
-
-**В проде (контейнер):**
 ```bash
-docker compose -f docker-compose.worker.yml exec worker python scripts/add_call.py \
-  --gate fid --company "ИмяКомпании" --record-id <uuid> \
-  --audio-url https://example.com/call.mp3 \
-  --contains "фраза которая должна быть" \
-  --absent "галлюцинация которой быть не должно" \
-  --different "оператор сказал X|клиент ответил Y" \
-  --same "одна реплика часть 1|одна реплика часть 2"
+# Сборка Docker-образа воркера с поддержкой диаризации
+ENABLE_DIARIZATION=true docker compose -f docker-compose.worker.yml up -d --build
+
+# Локальная сборка Go-бинарников с диаризацией
+cd worker
+CGO_ENABLED=0 go build -o ./download-models ./cmd/download-models
+./download-models --dir ./models --diarization
+CGO_ENABLED=1 go build -tags diarization -o ./worker ./cmd/worker
+CGO_ENABLED=1 go build -tags diarization -o ./transcribe-cli ./cmd/transcribe-cli
 ```
 
-**Локальная разработка (если есть `worker/.venv`):**
+### Уровень 2 — Этап запуска воркера (`worker/.env`)
+
+Даже если бинарник собран с `-tags diarization`, в рантайме диаризация управляется флагом:
+
+```env
+DIARIZATION_ENABLED=false   # true — загрузить модели диаризации в RAM
+```
+
+- При `DIARIZATION_ENABLED=false` модели диаризации не загружаются в память, а `capabilities` возвращает `diarization: false`, `diarization_build: true`, `diarization_enabled: false`, `diarization_reason: "disabled_by_config"`.
+- Если модели отсутствуют на диске или не инициализировались, воркер не падает — он продолжает принимать обычные ASR-задачи и сообщает `diarization_reason: "models_missing"` или `"init_failed"`.
+- При включённой диаризации и прохождении инициализации воркер сообщает `diarization: true`, `diarization_reason: null`.
+
+### Уровень 3 — Master API (`backend`) и Frontend
+
+- В Master задаётся глобальный feature flag:
+  ```env
+  DIARIZATION_FEATURE_ENABLED=false
+  ```
+- При отправке задачи с `diarizationEnabled=true`:
+  - Если `DIARIZATION_FEATURE_ENABLED=false` → HTTP `400 Bad Request` (`code: "DIARIZATION_DISABLED"`), загруженный файл сразу удаляется с диска.
+  - Если флаг включён, но нет ни одного онлайн-воркера с `capabilities.diarization === true` → HTTP `503 Service Unavailable` (`code: "DIARIZATION_UNAVAILABLE"`), файл также очищается.
+- `TaskScheduler` маршрутизирует задачи с диаризацией **только** на воркеры с `capabilities.diarization === true`.
+- `GET /api/v1/workers/capabilities` и `GET /api/health` отдают актуальное состояние (`diarizationAvailable`, `diarizationFeatureEnabled`, `diarizationReason`), по которому Frontend автоматически отключает переключатель диаризации с понятной подсказкой.
+
+## Поведение сегментов без диаризации
+
+Даже когда диаризация выключена, пайплайн Silero VAD формирует массив `extended_result.segments` с таймкодами (`start`, `end`, `speaker: "Спикер 1"`, `text`). Это гарантирует работу интерактивного аудиоплеера и экспорта субтитров `.srt` / `.vtt` в любых режимах.
+
+## Ресурсы при включении CPU-диаризации
+
+Модели сегментации и эмбеддингов увеличивают потребление RAM и CPU. При включении `DIARIZATION_ENABLED=true` рекомендуется поднять лимиты в `.env` и `worker/.env`:
+
+- `WORKER_MAX_MEMORY_MB`: от `2048` до `3072` МБ (вместо `1536` МБ для чистого ASR)
+- `WORKER_DOCKER_MEM_LIMIT`: `3072m` (с запасом поверх `WORKER_MAX_MEMORY_MB`)
+- `WORKER_MAX_CPU_CORES` / `WORKER_DOCKER_CPUS`: `4` для комфортного RTF на длинных записях
+
+## Эталонный регрессионный набор (`testdata/fid/`)
+
+В каталоге [`testdata/fid/`](../testdata/fid/) сохранены 7 эталонных JSON-фикстур телефонных звонков (метаданные и проверки качества разделения реплик) для валидации регрессии при настройке диаризации и локальных бенчмарках через `transcribe-cli`:
+
 ```bash
 cd worker
-.venv/bin/python scripts/add_call.py --gate fid --company ... # остальное так же
+./transcribe-cli --audio /path/to/call.mp3 --models-dir ./models --diarization --num-speakers 2 --json
 ```
 
-Детали схемы — в [worker/test_data/reports/README.md](../worker/test_data/reports/README.md).
+## Принципы качества (что НЕ делать)
 
-## Прогон регрессии
-
-В проде:
-```bash
-docker compose -f docker-compose.worker.yml exec worker python scripts/evaluate_diarization_quality.py \
-  --golden test_data/reports/fid/ --download
-```
-
-Или официальный gate (мягкий, фразовый, порог 0.95):
-
-```bash
-docker compose -f docker-compose.worker.yml exec worker bash scripts/diarization_quality_gate.sh
-```
-
-Локально (dev) — те же команды без `docker compose ... exec worker`, через `.venv/bin/python`.
-
-## Что было сделано в коде (универсально)
-
-- [f5f16b6](https://github.com/Tozix/giga-vox/commit/f5f16b6):
-  - `config.py`: дефолты refinement-кнопок выровнены к измеренному оптимуму.
-  - `.env.example` / `example.env`: рекомендованные значения с обоснованием в комментариях.
-  - `evaluate_diarization_quality.py`: новый тип проверки `absent` для guard'а от ASR-галлюцинаций.
-  - `asr_fidelity_golden.json`: первоначальный строгий gate (позже мигрирован в `reports/fid/`).
-- [e03ca19](https://github.com/Tozix/giga-vox/commit/e03ca19):
-  - `speaker_diarization.py`: split-логика теперь сама понимает 8 кГц/narrowband
-    (через `_effective_telephony`, set в `diarize()` из `audio_profile.telephony_like`),
-    не зависит от литерального `PREPROCESSING_PROFILE`. Защищает от silent-merges,
-    когда юзер забыл выставить `PREPROCESSING_PROFILE=telephony`.
-  - `load_golden()` теперь принимает директорию.
-  - `worker/test_data/reports/fid/*.json` — по одному файлу на запись.
-  - `worker/scripts/add_call.py` — CLI для добавления новой компании/звонка.
-  - `worker/test_data/reports/README.md` — формат + примеры.
-
-## Когда стоит вернуться
-
-- Появится возможность работы с **широкополосным звуком** (16 кГц+, не телефония) —
-  pyannote community-1 будет работать корректно, акустический потолок диаризации поднимется.
-- Появятся **многоканальные записи** — `DIARIZATION_STEREO_SPLIT=true` даст 100% разделение.
-- Появится бюджет на **enrollment операторов** (см. [RECOMMENDATIONS.md](RECOMMENDATIONS.md) →
-  Продуктовые фичи) — даст качественный скачок без оверфита.
-- Появится более 6 ref-звонков в `reports/fid/` — текущие выводы можно будет
-  проверить на устойчивость.
-
-## Память сессии
-
-См. [memory файл расследования](../../.claude/projects/-home-tozix-dev-giga-vox/memory/giga-vox-diarization-investigation.md)
-(подробности по каждому отвергнутому эксперименту, root causes, gotcha с `load_dotenv(override=True)`).
+1. **Не добавлять лексические эвристики под конкретные фразы компаний** — это приводит к оверфиту на текущий набор звонков и ломает новые домены.
+2. **Не ломать ASR-сегментацию чрезмерно мелким разбиением** — короткие фрагменты ухудшают качество GigaAM v4; используйте оптимальное окно Silero VAD (`MAX_SEGMENT_SEC=25`, `VAD_MIN_SILENCE_SEC=0.35`, `VAD_MIN_SPEECH_SEC=0.25`).
+3. **Для определения ролей `operator`/`client` без оверфита** используйте акустические voiceprint-профили операторов — см. [`VOICEPRINT.md`](VOICEPRINT.md).
+4. **Не превышать лимиты памяти** — воркер автоматически отклоняет новые офферы (`task_reject` с причиной `memory_limit`), когда RSS достигает `MEMORY_ADMISSION_LIMIT_PCT` (по умолчанию `85%`).

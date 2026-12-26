@@ -1,51 +1,81 @@
-# ============================================================
-# Worker Dockerfile
-# Multi-stage: builder → runtime
-# ============================================================
-FROM python:3.10-slim AS builder
+ARG ENABLE_DIARIZATION=false
+ARG PRELOAD_MODELS=true
+ARG GIGAAM_V4_MODEL_URL=""
 
-WORKDIR /app
+FROM golang:1.26-bookworm AS builder
 
-RUN apt-get update && apt-get install -y \
-    ffmpeg libsndfile1 git build-essential pkg-config libssl-dev curl \
-    && rm -rf /var/lib/apt/lists/*
+ARG TARGETARCH
+ARG ENABLE_DIARIZATION
+ARG PRELOAD_MODELS
+ARG GIGAAM_V4_MODEL_URL
 
-ARG INSTALL_PYANNOTE_AUDIO=false
-ARG INSTALL_PYANNOTE_RS=false
+WORKDIR /src
 
-# Изоляция venv для независимости от системного Python
-RUN python -m venv /opt/venv
-ENV PATH="/opt/venv/bin:$PATH"
+COPY go.mod go.sum ./
+RUN go mod download github.com/coder/websocket github.com/k2-fsa/sherpa-onnx-go/v2 github.com/k2-fsa/sherpa-onnx-go-linux/v2
 
-# Кэшируем pip wheel cache
-COPY requirements.txt requirements-pyannote.txt ./
-COPY scripts/install_pyannote_rs.sh ./scripts/install_pyannote_rs.sh
-RUN pip install --no-cache-dir -r requirements.txt && \
-    if [ "$INSTALL_PYANNOTE_AUDIO" = "true" ]; then pip install --no-cache-dir 'pyannote.audio>=4.0,<5.0'; fi && \
-    if [ "$INSTALL_PYANNOTE_RS" = "true" ]; then \
-        if ! (pip install --no-cache-dir 'pyannote-rs>=2.0.0' || INSTALL_DIR=/opt/venv/bin bash ./scripts/install_pyannote_rs.sh --force); then \
-            echo "WARN: установка pyannote-rs (speed-tier) не удалась; воркер продолжит работу на альтернативных бэкендах диаризации"; \
-        fi; \
+COPY cmd/ ./cmd/
+COPY internal/ ./internal/
+
+RUN set -eux; \
+    BUILD_TAGS=""; \
+    if [ "${ENABLE_DIARIZATION}" = "true" ]; then \
+      BUILD_TAGS="-tags diarization"; \
+    fi; \
+    mkdir -p /out/lib /out/models; \
+    CGO_ENABLED=1 go build -trimpath ${BUILD_TAGS} -ldflags="-s -w" -o /out/worker ./cmd/worker; \
+    CGO_ENABLED=1 go build -trimpath ${BUILD_TAGS} -ldflags="-s -w" -o /out/transcribe-cli ./cmd/transcribe-cli; \
+    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/download-models ./cmd/download-models; \
+    case "${TARGETARCH:-amd64}" in \
+      amd64) LIB_TRIPLE="x86_64-unknown-linux-gnu" ;; \
+      arm64) LIB_TRIPLE="aarch64-unknown-linux-gnu" ;; \
+      *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    SHERPA_MOD_DIR="$(go list -m -f '{{.Dir}}' github.com/k2-fsa/sherpa-onnx-go-linux/v2)"; \
+    cp -a "${SHERPA_MOD_DIR}/lib/${LIB_TRIPLE}"/*.so* /out/lib/
+
+RUN set -eux; \
+    if [ "${PRELOAD_MODELS}" = "true" ]; then \
+      export GIGAAM_V4_MODEL_URL="${GIGAAM_V4_MODEL_URL}"; \
+      if [ "${ENABLE_DIARIZATION}" = "true" ]; then \
+        /out/download-models --dir /out/models --diarization; \
+      else \
+        /out/download-models --dir /out/models; \
+      fi; \
     fi
 
+FROM debian:bookworm-slim AS runtime
 
-FROM python:3.10-slim
-
-WORKDIR /app
-
-RUN apt-get update && apt-get install -y \
-    ffmpeg libsndfile1 \
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ffmpeg \
+        ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-# Копируем виртуальное окружение из builder
-COPY --from=builder /opt/venv /opt/venv
-ENV PATH="/opt/venv/bin:$PATH"
+COPY --from=builder /out/lib/ /usr/local/lib/
+RUN echo "/usr/local/lib" > /etc/ld.so.conf.d/sherpa-onnx.conf && ldconfig
 
-COPY . .
+COPY --from=builder /out/worker /usr/local/bin/worker
+COPY --from=builder /out/transcribe-cli /usr/local/bin/transcribe-cli
+COPY --from=builder /out/download-models /usr/local/bin/download-models
+COPY --from=builder /out/models /app/models
 
-ARG WESPEAKER_MODEL=english
-RUN python scripts/download_models.py --wespeaker ${WESPEAKER_MODEL} || true
+# Verify shared libraries resolve and CLI starts cleanly
+RUN ldd /usr/local/bin/worker && /usr/local/bin/transcribe-cli --help
 
-ENV LOG_LEVEL=INFO
+RUN groupadd -r worker \
+    && useradd -r -g worker -m -d /app worker \
+    && mkdir -p /app/models /app/voiceprints \
+    && chown -R worker:worker /app
 
-CMD ["python", "main.py"]
+ENV LD_LIBRARY_PATH=/usr/local/lib \
+    ENVIRONMENT=production \
+    MODELS_DIR=/app/models \
+    VOICEPRINT_DIR=/app/voiceprints \
+    DIARIZATION_ENABLED=false \
+    VOICEPRINT_ENABLED=false
+
+WORKDIR /app
+USER worker
+
+ENTRYPOINT ["/usr/local/bin/worker"]

@@ -1,274 +1,151 @@
-# Обновление прода — что менять в `.env` и compose
+# Чек-лист обновления продакшена (v2 — Go CPU Worker, NestJS 12, Raw WS)
 
-> Применимо к коммитам `f5f16b6 → e03ca19 → b9c8931` (ветка `ref24`)
-> поверх предыдущего прод-состояния. Backend-кода новых изменений нет, ML-моделей
-> тоже — обновление безопасное и быстрое. Все «новые» переменные имеют дефолты
-> в коде, поэтому **не обязательны**, но рекомендованы.
+Руководство по переводу продакшен-инсталляции Giga-Vox на полностью **CPU-only** стек:
+- **Worker**: Go 1.26 (`sherpa-onnx-go/v2`, GigaAM v4 ONNX INT8, Silero VAD, жёсткие лимиты CPU/RAM/RSS + Docker cgroups)
+- **Backend (Master)**: NestJS 12 + Node.js 24 Alpine + Prisma 7.10.1 + PostgreSQL 17 + чистый WebSocket `/ws/node` + SSE + fail-fast проверка секретов
+- **Frontend**: React 19.3 + Vite 8.4 + TailwindCSS 4.3 (Node.js 24 Alpine build)
 
-## TL;DR — обязательный минимум
-
-В **worker/.env** на каждом воркере поменять 5 значений диаризации
-(это и есть весь выигрыш FID 0.800 → 0.889). API/Master не требует изменений
-в окружении. Schema БД не менялась — миграции не нужны.
-
-```diff
-- DIARIZATION_BACKEND=auto
-+ DIARIZATION_BACKEND=senko
-
-- DIARIZATION_REFINE_THRESHOLD_SEC=2.5
-+ DIARIZATION_REFINE_THRESHOLD_SEC=1.5
-- DIARIZATION_REFINE_WINDOW_SEC=0.75
-+ DIARIZATION_REFINE_WINDOW_SEC=0.5
-- DIARIZATION_REFINE_SHIFT_SEC=0.25
-+ DIARIZATION_REFINE_SHIFT_SEC=0.2
-- DIARIZATION_REFINE_MIN_SUBSEG_SEC=0.4
-+ DIARIZATION_REFINE_MIN_SUBSEG_SEC=0.3
-```
-
-Если у вас GPU-воркеры через `docker-compose.worker.gpu.yml`,
-дополнительно см. §3.
+> **Breaking changes протокола воркеров:** воркеры теперь подключаются по чистому WebSocket `/ws/node` с заголовками `Authorization: Bearer <NODE_TOKEN>` и `X-Node-Id` (без query-параметров). Обновите Nginx, Master и воркеры согласованно. Публичный REST API для внешних клиентов обратно совместим (включая legacy-алиасы моделей `v3_*`/`v2_*`).
 
 ---
 
-## 1. Backend (Master API)
+## 1. Подготовка секретов и корневого `.env` (Master)
 
-### Изменений по сравнению с предыдущим деплоем — **нет**
+В новом `docker-compose.yml` полностью убраны захардкоженные пароли PostgreSQL, а Master в `NODE_ENV=production` выполняет **fail-fast валидацию** секретов при старте:
 
-Текущая ветка не трогала `backend/`. Перезапуск API не требуется. Если всё же
-делаете полный rolling-update — проверьте, что **обязательные** переменные
-выставлены (иначе приложение упадёт при старте через `getRequiredEnv`):
-
-| Переменная | Тип | Где используется |
-|---|---|---|
-| `DATABASE_URL` | required | подключение к PostgreSQL |
-| `JWT_SECRET` | required | подпись JWT-токенов |
-| `ADMIN_USERNAME` | required | вход в админ-панель |
-| `ADMIN_PASSWORD` | required | вход в админ-панель |
-| `NODE_TOKEN` | **должен совпадать с воркером** | проверка handshake воркера в `workers.gateway.ts` |
-| `PORT` | default `3000` | HTTP-порт |
-| `API_PUBLIC_URL` | default `http://localhost:3000` | публичный URL (для воркеров и клиентов) |
-| `JWT_EXPIRES_IN` | default `24h` | срок жизни JWT |
-
-> 🔴 Если в проде `NODE_TOKEN=secret_node_token` (дефолт из `.env.example`) —
-> поменяйте на нормальный секрет. Любой, кто его узнает, сможет
-> представиться воркером. См. [RECOMMENDATIONS.md §1.1](RECOMMENDATIONS.md#11-дефолтный-секрет-воркера--critical).
-> Тот же `NODE_TOKEN` должен быть и в `worker/.env`.
-
----
-
-## 2. Worker — основное (`worker/.env`)
-
-### 2.1. Применить diff диаризации (обязательно для эффекта)
-
-См. TL;DR выше. Без этих 5 строк новый код-дефолты в `config.py` НЕ применятся,
-потому что [`load_dotenv(override=True)`](../worker/config/config.py#L27) даёт
-приоритет значениям из `.env`.
-
-### 2.2. Проверить, что остальные ключи на месте
-
-В `.env.example` обновились комментарии (рекомендованные значения для телефонии).
-Полезно сверить с вашим живым `.env` следующие ключи (значения у вас уже
-должны быть, просто сверьтесь):
+| Переменная | Требование в production | Назначение |
+| --- | --- | --- |
+| `POSTGRES_USER` | по умолчанию `gigavox` | пользователь PostgreSQL |
+| `POSTGRES_PASSWORD` | **обязательна** (без дефолта) | пароль PostgreSQL |
+| `POSTGRES_DB` | по умолчанию `gigavox` | имя базы данных |
+| `JWT_SECRET` | **>= 24 символа**, не placeholder | подпись JWT |
+| `NODE_TOKEN` | **>= 24 символа**, не placeholder, совпадает с воркерами | авторизация `/ws/node` и `/api/internal/files/:taskId` |
+| `ADMIN_USERNAME` | по умолчанию `admin` | логин администратора |
+| `ADMIN_PASSWORD` | **>= 12 символов**, не placeholder | пароль администратора |
+| `DIARIZATION_FEATURE_ENABLED` | `false` (по умолчанию) или `true` | глобальный feature-flag диаризации |
+| `API_PUBLIC_URL` | публичный HTTPS/HTTP URL | формирование ссылок и auto-allow хоста Master в воркере |
+| `CORS_ORIGINS` | список origin'ов через запятую | разрешённые домены фронтенда |
 
 ```bash
-PREPROCESSING_PROFILE=telephony   # 8 кГц mono звонки
-ROLE_LABELING_MODE=callcenter      # роли менеджер/клиент
-MODEL_TYPE=v3_e2e_rnnt             # ASR-модель (RNNT, протестировано)
-DIARIZATION_MER_COS=0.98           # cluster merge cosine
-DIARIZATION_ACCURATE=true
-DIARIZATION_RESAMPLE=true          # librosa soxr_hq
-DIARIZATION_NORMALIZE_PEAK=true
-DIARIZATION_PROBE_ENABLED=false
-DIARIZATION_PROFILE=accuracy_cpu
-
-DIARIZATION_TELEPHONY_MIN_TURN_SEC=0.30
-DIARIZATION_TELEPHONY_SECONDARY_RATIO=0.10
-DIARIZATION_TELEPHONY_SECONDARY_MIN_SEC=0.8
-
-NODE_TOKEN=<тот же что у Master>
-MASTER_WS_URL=<URL Master API>
-NODE_ID=<уникальный для каждого воркера, иначе они затирают друг друга в БД>
+cp .env.example .env
+# Заполните реальные секреты в .env (права 600)
+chmod 600 .env
 ```
 
-### 2.3. Новых обязательных переменных нет
+> **Примечание при обновлении существующей БД PostgreSQL:** если ранее контейнер использовал `postgres:15-alpine` с томом `postgres_data`, сделайте логический дамп (`pg_dump`) до перехода на `postgres:17-alpine` и восстановите данные в чистый том (мажорные версии PostgreSQL несовместимы по бинарному формату PGDATA).
 
-Все добавленные дефолты в `config.py` (`telephony_like` авто-детект) работают
-без env-флагов. Если вдруг видите регрессию — можете явно отключить:
+---
+
+## 2. Миграция БД (Prisma 7.10.1)
+
+Контейнер `master` автоматически запускает `npx prisma migrate deploy` перед стартом приложения. Миграция `20261226_cascade_and_capabilities` выполняет два безопасных изменения:
+1. Добавляет `ON DELETE CASCADE` на внешний ключ `task_events.task_id`.
+2. Добавляет nullable JSONB-колонку `worker_nodes.capabilities`.
+
+Существующие строки не затрагиваются.
+
+---
+
+## 3. Обновление конфигурации Nginx
+
+Замените старый прокси-блок на новый WebSocket `/ws/node` и добавьте небуферизируемый прокси для SSE-стримов. Эталонные конфиги:
+- [`deploy/nginx-gigavox.conf`](../deploy/nginx-gigavox.conf)
+- [`deploy/nginx-vhost.conf.example`](../deploy/nginx-vhost.conf.example)
+
+Ключевые директивы:
+- `location /ws/node` — `proxy_http_version 1.1`, `Upgrade $http_upgrade`, `Connection "upgrade"`, `proxy_buffering off`, `proxy_read_timeout 86400s`.
+- `location ~ ^/api/v1/transcription/(events|task/[^/]+/events)$` — `proxy_buffering off`, `proxy_cache off`, `chunked_transfer_encoding on`, `proxy_read_timeout 86400s`.
+- `client_max_body_size 256M;` — согласовано с лимитом загрузки 200 МБ.
+
+Проверьте и примените конфиг:
 ```bash
-# Отключает авто-детект телефонии в split-логике (откат к старому поведению)
-# Обычно не нужно.
-DIARIZATION_AUTODETECT_TELEPHONY=false
+sudo nginx -t && sudo systemctl reload nginx
 ```
-(этой переменной в коде пока нет — флаг для будущего отключения, если понадобится).
 
 ---
 
-## 3. Worker — Docker Compose (GPU)
+## 4. Деплой Master и Frontend
 
-[`docker-compose.worker.gpu.yml`](../docker-compose.worker.gpu.yml) сейчас
-**хардкодит** диаризацию через `environment:`:
+```bash
+# 1. Поднять Master + PostgreSQL 17
+./deploy-master.sh
 
-```yaml
-- DIARIZATION_BACKEND=auto
-- DIARIZATION_PROFILE=accuracy_cpu
+# 2. Проверить healthcheck (должен вернуть db: "up" и status)
+curl -fsS http://127.0.0.1:${MASTER_HOST_PORT:-4545}/api/health
+
+# 3. Пересобрать и выложить статику фронтенда (Node 24 + Vite 8)
+cp frontend/env.example frontend/.env
+# Отредактируйте frontend/.env (VITE_API_URL)
+OUTPUT_DIR=/var/www/gigavox ./build-frontend.sh
 ```
 
-`auto` в этом списке = регрессия. Поменять на:
-
-```diff
--       - DIARIZATION_BACKEND=auto
-+       - DIARIZATION_BACKEND=senko
-        - DIARIZATION_PROFILE=accuracy_cpu
-+       - DIARIZATION_REFINE_THRESHOLD_SEC=1.5
-+       - DIARIZATION_REFINE_WINDOW_SEC=0.5
-+       - DIARIZATION_REFINE_SHIFT_SEC=0.2
-+       - DIARIZATION_REFINE_MIN_SUBSEG_SEC=0.3
-        - PYANNOTE_AUDIO_DEVICE=cuda
+Adminer больше не запускается по умолчанию (вынесен в debug-профиль):
+```bash
+docker compose --profile debug up -d adminer
 ```
-
-> Эти `environment:` значения **перекрывают** `worker/.env` при запуске через
-> compose. Поэтому правка `worker/.env` без правки `docker-compose.worker.gpu.yml`
-> на GPU-воркерах не подействует.
-
-[`docker-compose.worker.yml`](../docker-compose.worker.yml) (CPU) хардкодит
-только `PYTHONUNBUFFERED=1` — диаризацию берёт из `worker/.env`. Этот файл
-**править не нужно** (если только не планируете включать voiceprint, см. §3.5).
-
-### 3.5. Volume для voiceprints (только если планируете включать VOICEPRINT_ENABLED)
-
-Фича voiceprint enrollment (см. [VOICEPRINT.md](VOICEPRINT.md)) хранит данные
-в `/app/voiceprints/` ВНУТРИ контейнера. Без volume mount эти данные исчезнут
-при `docker compose down` / пересборке образа. Если хотите включать voiceprint
-в проде — в **обоих** compose-файлах:
-
-```diff
- services:
-   worker:
-     volumes:
-       - ./worker/models:/app/models
-       - ./worker/models/hf:/root/.cache/huggingface
-+      - ./worker/voiceprints:/app/voiceprints
-```
-
-Если voiceprint НЕ используется (`VOICEPRINT_ENABLED=false` или не указано)
-— этот volume не нужен.
 
 ---
 
-## 4. Порядок применения
+## 5. Настройка и деплой Go CPU-воркеров
 
-### Подход A (rolling, без даунтайма)
+Подготовьте `worker/.env` по шаблону [`worker/.env.example`](../worker/.env.example):
 
-1. Бэкап текущего `worker/.env` и `docker-compose.worker.gpu.yml`:
+```bash
+cp worker/.env.example worker/.env
+```
+
+Обязательно проверьте ключевые параметры:
+- `MASTER_WS_URL=wss://your-domain.com/ws/node` (или `ws://<master-ip>:4545/ws/node` во внутренней сети)
+- `NODE_TOKEN=<тот же токен >= 24 символов, что в Master .env>`
+- `NODE_ID=<уникальный ID воркера: [a-zA-Z0-9._-]{1,128}>`
+- `MODEL_TYPE=v4_rnnt`
+- `DIARIZATION_ENABLED=false` (или `true`, если образ собран с `ENABLE_DIARIZATION=true`)
+- `WORKER_MAX_CPU_CORES=2`, `MAX_CONCURRENT_JOBS=1`, `ONNX_NUM_THREADS=0` (авто), `FFMPEG_THREADS=1`
+- `WORKER_MAX_MEMORY_MB=1536`, `MEMORY_ADMISSION_LIMIT_PCT=85`
+- `AUDIO_URL_ALLOW_PRIVATE=false` (хост Master разрешается автоматически; при загрузке с приватных интранет-серверов укажите `AUDIO_URL_ALLOW_PRIVATE=true` и ограничьте `AUDIO_URL_ALLOWED_HOSTS`)
+
+Cgroup-лимиты контейнера задаются в корневом `.env` (или переменных окружения перед запуском):
+```env
+WORKER_DOCKER_CPUS=2.0
+WORKER_DOCKER_MEM_LIMIT=2048m
+ENABLE_DIARIZATION=false
+PRELOAD_MODELS=true
+```
+
+Запуск воркера:
+```bash
+./deploy-worker.sh
+```
+
+Для сборки воркера с опциональной CPU-диаризацией:
+```bash
+ENABLE_DIARIZATION=true ./deploy-worker.sh
+```
+
+---
+
+## 6. Проверки после деплоя
+
+1. **Master health и capabilities:**
    ```bash
-   cp worker/.env worker/.env.bak.$(date +%F)
+   curl -fsS https://your-domain.com/api/health
    ```
-2. На одной CPU-воркер-ноде применить worker/.env diff из §2.1, перезапустить контейнер.
-3. Подождать 10-15 минут, через мониторинг проверить:
-   - `transcription_tasks` в БД: новые задачи получает воркер с обновлённым `.env`.
-   - В логах воркера должно быть `Senko Diarizer: mer_cos=0.980` и
-     `Refinement: ... split, ... new speaker boundaries detected`.
-   - Если есть Prometheus/log-aggregation — следить за counter ошибок.
-4. Раскатить на остальные CPU-воркеры.
-5. Аналогично для GPU-воркеров: правка `docker-compose.worker.gpu.yml` (§3) + перезапуск по одному.
-6. Backend перезапускать не требуется (нет изменений).
-
-### Подход B (короткий полный простой)
-
-1. Остановить все воркеры (Master продолжит принимать задачи, они уйдут в `PENDING`).
-2. Применить `.env` diff на всех воркерах + поправить `docker-compose.worker.gpu.yml`.
-3. Запустить воркеры.
-4. Master автоматически раздаст `PENDING` задачи воркерам (через offer/accept).
-
-Lease-механизм у Master (~30с TTL) выдержит небольшой простой воркеров без
-потери задач.
+   Проверьте: `"db": "up"`, `"onlineWorkers": >= 1`, ожидаемое значение `"diarizationAvailable"`.
+2. **Логи воркера:**
+   ```bash
+   docker compose -f docker-compose.worker.yml logs -f worker
+   ```
+   Воркер при старте выводит сводку лимитов (`cpu_cores`, `onnx_threads`, `mem_limit_mb`, `diarization`, `master_ws_url`) без секретов и подключается к `/ws/node` с получением `worker_ack`.
+3. **Офлайн-проверка ASR внутри контейнера воркера:**
+   ```bash
+   docker compose -f docker-compose.worker.yml exec worker transcribe-cli --help
+   ```
+4. **Проверка SSE и UI:** откройте веб-интерфейс, загрузите короткий аудиофайл (10–30 с), убедитесь, что прогресс обновляется в реальном времени (SSE без буферизации), аудиоплеер перематывается по сегментам и задача завершается со статусом `COMPLETED`.
 
 ---
 
-## 5. Проверка после деплоя
+## 7. Откат (Rollback)
 
-### 5.1. Smoke-тест по логам воркера
-
-В логах нового запуска воркера должно появиться (после первой задачи):
-```
-[Diarization] Senko Diarizer: mer_cos=0.980 (reduce over-merging)
-[Diarization] Senko patched: vad_threshold=0.45, min_silence=50ms, ...
-[Diarization] Senko diarize: raw_speakers_detected=2, merged_speakers_detected=2, ...
-[Diarization] Refinement: <N> long segments split, <M> new speaker boundaries detected
-```
-
-Если видите `Auto: backend=wespeaker score=0.97` (auto-роутер выбрал wespeaker) —
-значит `.env` не применился или compose-override сильнее (см. §3).
-
-### 5.2. Регрессионный gate (только если есть копия 6 ref-звонков на проде)
-
-В контейнере:
-```bash
-docker compose -f docker-compose.worker.yml exec worker python scripts/evaluate_diarization_quality.py \
-  --golden test_data/diarization_golden.json --download
-```
-Ожидаемое: `Средний best-score: 1.000` (мягкий gate, все 6 — `OK`).
-
-Строгий gate:
-```bash
-docker compose -f docker-compose.worker.yml exec worker python scripts/evaluate_diarization_quality.py \
-  --golden test_data/reports/fid/ --download
-```
-Ожидаемое: средний FID ~0.889 (Флора — единственный «жёлтый», см.
-[DIARIZATION.md](DIARIZATION.md)).
-
-> Для локального dev те же команды без `docker compose ... exec worker`,
-> просто `cd worker && .venv/bin/python scripts/...` если есть `.venv`
-> для разработки (в проде .venv не используется — все deps стоят
-> системно через `pip install` в Dockerfile).
-
-### 5.3. Sanity-метрики на боевом потоке
-
-Через 1-2 часа после раскатки сравнить с дозираскатками:
-- Среднее `speaker_changes` на минуту разговора (`extendedResult.diarization.speaker_changes / duration_seconds * 60`).
-  Ожидается рост на 10-20% (мы стали лучше ловить короткие реплики).
-- Доля задач с `warnings: ["single_speaker_only"]` → должна остаться той же или упасть.
-- Доля задач с `warnings: ["text_loss_detected"]` → не должна расти.
-- Среднее `rtf` (real-time factor) на воркере → не должно ухудшиться более чем на 10-15%.
-
----
-
-## 6. Откат (rollback)
-
-Полный откат **за минуту**: положить обратно бэкап `worker/.env` и перезапустить.
-
-```bash
-cp worker/.env.bak.YYYY-MM-DD worker/.env
-docker compose -f docker-compose.worker.yml restart worker
-# (или ваш orchestrator)
-```
-
-Никаких миграций БД делать **не нужно** — схема не менялась.
-
-Версия кода: если код тоже хочется откатить, на каждом воркере:
-```bash
-git checkout 26c30fc          # последний коммит до новых изменений
-docker compose -f docker-compose.worker.yml up -d --build worker
-```
-
-Master при откате воркеров продолжит работать.
-
----
-
-## 7. Что НЕ нужно делать
-
-- ❌ Не нужно обновлять Postgres / запускать миграции — `prisma/schema.prisma` не менялась.
-- ❌ Не нужно перебирать `node_modules` / `npm install` в backend — `package.json` не менялся.
-- ❌ Не нужно перекачивать ML-модели — `worker/models/` не менялся.
-- ❌ Не нужно ставить `pyannote.audio v4` в воркер — она в `requirements-pyannote.txt`
-  (опциональная), её не используем (см. [DIARIZATION.md](DIARIZATION.md), §«Что не делать»).
-
----
-
-## 8. Источники по теме
-
-- [DIARIZATION.md](DIARIZATION.md) — почему именно эти значения, что отвергнуто.
-- [RECOMMENDATIONS.md](RECOMMENDATIONS.md) — `NODE_TOKEN` fail-fast (§1.1),
-  пин git-deps (§2.1), backend-тесты на шедулер (§5.1).
-- [worker/.env.example](../worker/.env.example) — полный шаблон с
-  обновлёнными комментариями и рекомендованными значениями.
+1. Остановите новые контейнеры (`docker compose down` / `docker compose -f docker-compose.worker.yml down`).
+2. Восстановите резервную копию БД (`pg_restore` / `psql`) и предыдущие `.env` / Nginx конфиг.
+3. Переключите репозиторий на предыдущий релизный тег/коммит и поднимите сервисы заново.

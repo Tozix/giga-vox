@@ -7,7 +7,9 @@ import path from 'path'
 const API_URL = process.env.API_URL || 'http://localhost:3000/api/v1'
 const API_TOKEN = process.env.API_TOKEN || ''
 const AUDIO_DIR = process.env.AUDIO_DIR || path.resolve(__dirname, '..', 'test_audio')
-const MODEL = process.env.MODEL || 'v3_e2e_rnnt'
+const MODEL = process.env.MODEL || 'v4_rnnt'
+const PUNCTUATION_MODE = process.env.PUNCTUATION_MODE || 'basic'
+const SPEAKER_MODE = process.env.SPEAKER_MODE || 'fixed_2'
 const POLL_INTERVAL_MS = 3000
 const SUBMIT_CONCURRENCY = Number(process.env.SUBMIT_CONCURRENCY) || 5
 
@@ -26,13 +28,26 @@ interface TaskResult {
 
 type Mode = 'seq' | 'par'
 
+function getErrorMessage(err: unknown): string {
+  if (axios.isAxiosError(err)) {
+    const data = err.response?.data as { message?: string; code?: string } | undefined
+    if (data?.message) {
+      return data.code ? `${data.code}: ${data.message}` : data.message
+    }
+    return err.message
+  }
+  if (err instanceof Error) return err.message
+  return String(err)
+}
+
 async function submitTask(filePath: string, diarization: boolean): Promise<string> {
   const form = new FormData()
   form.append('file', fs.createReadStream(filePath))
   form.append('model', MODEL)
+  form.append('punctuationMode', PUNCTUATION_MODE)
   if (diarization) {
     form.append('diarizationEnabled', 'true')
-    form.append('speakerMode', 'auto')
+    form.append('speakerMode', SPEAKER_MODE)
   }
 
   const res = await axios.post(`${API_URL}/transcription/submit`, form, {
@@ -94,9 +109,10 @@ async function runSequential(files: string[], diarization: boolean): Promise<Tas
       } else {
         console.log(`  ✗ Ошибка: ${result.errorMessage}`)
       }
-    } catch (err: any) {
-      console.error(`  ✗ Ошибка запроса: ${err.message}`)
-      results.push({ taskId: '', fileName: file, durationSeconds: null, processingTime: null, status: 'FAILED', errorMessage: err.message })
+    } catch (err: unknown) {
+      const message = getErrorMessage(err)
+      console.error(`  ✗ Ошибка запроса: ${message}`)
+      results.push({ taskId: '', fileName: file, durationSeconds: null, processingTime: null, status: 'FAILED', errorMessage: message })
     }
   }
 
@@ -120,9 +136,10 @@ async function runParallel(files: string[], diarization: boolean): Promise<TaskR
         const taskId = await submitTask(filePath, diarization)
         console.log(`  ✓ Отправлен: ${file} (${fileSize} МБ) → ${taskId}`)
         return { file, taskId }
-      } catch (err: any) {
-        console.error(`  ✗ Ошибка отправки: ${file} — ${err.message}`)
-        results.push({ taskId: '', fileName: file, durationSeconds: null, processingTime: null, status: 'FAILED', errorMessage: err.message })
+      } catch (err: unknown) {
+        const message = getErrorMessage(err)
+        console.error(`  ✗ Ошибка отправки: ${file} — ${message}`)
+        results.push({ taskId: '', fileName: file, durationSeconds: null, processingTime: null, status: 'FAILED', errorMessage: message })
         return null
       }
     })
@@ -149,9 +166,10 @@ async function runParallel(files: string[], diarization: boolean): Promise<TaskR
           console.log(`  ✗ ${file}: ${result.errorMessage}`)
         }
         return result
-      } catch (err: any) {
-        console.error(`  ✗ ${file}: ошибка поллинга — ${err.message}`)
-        return { taskId, fileName: file, durationSeconds: null, processingTime: null, status: 'FAILED', errorMessage: err.message } as TaskResult
+      } catch (err: unknown) {
+        const message = getErrorMessage(err)
+        console.error(`  ✗ ${file}: ошибка поллинга — ${message}`)
+        return { taskId, fileName: file, durationSeconds: null, processingTime: null, status: 'FAILED', errorMessage: message } as TaskResult
       }
     },
   )
@@ -205,8 +223,8 @@ async function main() {
     console.error('Использование: npm run batch-transcribe -- <seq|par> <with|without>')
     console.error('  seq     — последовательная отправка (один за другим)')
     console.error('  par     — параллельная отправка (все разом, нагрузочный тест)')
-    console.error('  with    — транскрибация с диаризацией')
-    console.error('  without — транскрибация без диаризации')
+    console.error('  with    — транскрибация с диаризацией (требует DIARIZATION_FEATURE_ENABLED=true и capable воркер)')
+    console.error('  without — транскрибация без диаризации (режим CPU-only по умолчанию)')
     process.exit(1)
   }
 
@@ -218,8 +236,8 @@ async function main() {
   const diarization = diaArg === 'with'
 
   console.log(`\nРежим: ${modeArg === 'seq' ? 'Последовательный' : 'Параллельный (нагрузочный тест)'}`)
-  console.log(`Диаризация: ${diarization ? 'Включена' : 'Выключена'}`)
-  console.log(`Модель: ${MODEL}`)
+  console.log(`Диаризация: ${diarization ? `Включена (${SPEAKER_MODE})` : 'Выключена'}`)
+  console.log(`Модель: ${MODEL} (пунктуация: ${PUNCTUATION_MODE})`)
   console.log(`API: ${API_URL}`)
   console.log(`Папка с аудио: ${AUDIO_DIR}`)
   if (modeArg === 'par') {
@@ -253,7 +271,7 @@ async function main() {
   printSummary(results, scriptTimeSec)
 }
 
-main().catch((err) => {
-  console.error('Фатальная ошибка:', err.message)
+main().catch((err: unknown) => {
+  console.error('Фатальная ошибка:', getErrorMessage(err))
   process.exit(1)
 })

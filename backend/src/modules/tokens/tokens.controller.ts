@@ -21,6 +21,7 @@ import {
 import { FiltersDto } from '../../common/models/filters.dto';
 import { GlobalRole } from '../../common/models/global-role.enum';
 import { Roles } from '../../core/decorators/roles.decorator';
+import { RolesGuard } from '../../core/guards/roles.guard';
 import { CreateTokenDto } from './models/create-token.dto';
 import { TokenResponseDto } from './models/token-response.dto';
 import { TokensPaginateDto } from './models/tokens-paginate.dto';
@@ -34,7 +35,7 @@ import { TokensService } from './services/tokens.service';
 @ApiTags('Управление токенами')
 @ApiBearerAuth()
 @Controller('api/v1/admin/tokens')
-@UseGuards(AuthGuard('jwt'))
+@UseGuards(AuthGuard('jwt'), RolesGuard)
 @Roles(GlobalRole.ADMIN)
 @UseInterceptors(ClassSerializerInterceptor)
 export class TokensController {

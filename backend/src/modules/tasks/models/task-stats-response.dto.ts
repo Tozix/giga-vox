@@ -13,6 +13,9 @@ export class TaskStatsResponseDto {
   @ApiProperty({ description: 'Ошибка выполнения', example: 5 })
   failed: number;
 
-  @ApiProperty({ description: 'В очереди/обработке', example: 10 })
+  @ApiProperty({ description: 'В очереди', example: 8 })
   pending: number;
+
+  @ApiProperty({ description: 'В обработке', example: 2 })
+  processing: number;
 }

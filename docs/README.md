@@ -1,13 +1,15 @@
-# Документация giga-vox
+# Документация Giga-Vox
 
 | Документ | О чём |
-|---|---|
-| [DIARIZATION.md](DIARIZATION.md) | Итог расследования качества диаризации (ветка `ref24`): измеренный потолок FID 0.889, рекомендованный live-`.env` diff, как добавлять новые компании через `worker/test_data/reports/`, что НЕ делать (оверфит). |
-| [PROD_UPGRADE.md](PROD_UPGRADE.md) | **Чек-лист обновления прода** — что менять в `worker/.env`, в `docker-compose.worker.gpu.yml`, порядок применения, проверки, rollback. Backend без изменений; миграции БД не нужны. |
-| [VOICEPRINT.md](VOICEPRINT.md) | **Voiceprint enrollment операторов** — как зарегистрировать голос оператора однократно и получить акустическое определение роли operator/client (вместо лексических правил). Универсальная фича, default off, no overfit. |
-| [RECOMMENDATIONS.md](RECOMMENDATIONS.md) | Все остальные технические рекомендации из аудита: security, воспроизводимость сборки, гонки БД/шедулера, тестовое покрытие, продуктовые фичи (voiceprint, per-company лексикон, бизнес-слой), приоритизированный backlog P0–P4. |
+| --- | --- |
+| [DIARIZATION.md](DIARIZATION.md) | 3-уровневая опциональная CPU-диаризация (`-tags diarization`, `DIARIZATION_ENABLED`, `DIARIZATION_FEATURE_ENABLED`), модели `sherpa-onnx`, эталонные FID-метаданные в `testdata/fid/` и принципы защиты от оверфита. |
+| [VOICEPRINT.md](VOICEPRINT.md) | Акустическое определение роли `operator`/`client` по voiceprint-профилям в Go-воркере (`worker/voiceprints/<company_id>.json`), формат файлов, настройка `VOICEPRINT_ENABLED` и privacy. |
+| [PROD_UPGRADE.md](PROD_UPGRADE.md) | Чек-лист обновления продакшена на Go 1.26 CPU-воркер, NestJS 12 + Node 24, raw WebSocket `/ws/node`, Prisma-миграцию, cgroups и fail-fast проверку секретов. |
+| [RECOMMENDATIONS.md](RECOMMENDATIONS.md) | Статус выполненных мер безопасности и надёжности (аудит) + актуальный roadmap дальнейших улучшений. |
 
 См. также:
-- [`worker/TESTING.md`](../worker/TESTING.md) — как запускать локально и benchmark'ить ASR.
-- [`worker/test_data/reports/README.md`](../worker/test_data/reports/README.md) — формат per-call отчётов для регрессии.
-- [`AGENTS.md`](../AGENTS.md) — гайд для AI-ассистентов по проекту.
+- [`README.md`](../README.md) — обзор архитектуры и быстрый старт.
+- [`AGENTS.md`](../AGENTS.md) — команды сборки/тестов, код-стайл и карта окружения.
+- [`deploy/README.md`](../deploy/README.md) — настройка Nginx (`/ws/node` + SSE) и деплой контейнеров.
+- [`frontend/DESIGN.md`](../frontend/DESIGN.md) — дизайн-система и UI-архитектура фронтенда.
+- [`scripts/README.md`](../scripts/README.md) — скрипт пакетного/нагрузочного тестирования `batch-transcribe.ts`.

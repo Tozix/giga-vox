@@ -18,8 +18,13 @@ import {
 import { FiltersDto } from '../../common/models/filters.dto';
 import { GlobalRole } from '../../common/models/global-role.enum';
 import { Roles } from '../../core/decorators/roles.decorator';
+import { RolesGuard } from '../../core/guards/roles.guard';
 import { CreateWorkerDto } from './models/create-worker.dto';
-import { WorkerQueueStateDto } from './models/worker-queue-state.dto';
+import { ClusterCapabilitiesDto } from './models/worker-capabilities.dto';
+import {
+  WorkerQueueStateDto,
+  WorkersQueueStateResponseDto,
+} from './models/worker-queue-state.dto';
 import { WorkerResponseDto } from './models/worker-response.dto';
 import { WorkersPaginateDto } from './models/workers-paginate.dto';
 import { WorkersService } from './services/workers.service';
@@ -30,7 +35,7 @@ import { WorkersService } from './services/workers.service';
 @ApiTags('Воркеры')
 @ApiBearerAuth()
 @Controller('api/v1/workers')
-@UseGuards(AuthGuard('jwt'))
+@UseGuards(AuthGuard('jwt'), RolesGuard)
 @UseInterceptors(ClassSerializerInterceptor)
 export class WorkersController {
   constructor(private readonly workersService: WorkersService) {}
@@ -42,10 +47,7 @@ export class WorkersController {
   @ApiOperation({
     summary: 'Получить список воркеров',
     description:
-      'Возвращает пагинированный список вычислительных узлов. ' +
-      'Этот метод позволяет узнать текущую загрузку и статус каждого воркера, ' +
-      'сколько активных задач (activeJobs) они выполняют в данным момент. ' +
-      'Параметры пагинации не обязательны.',
+      'Возвращает пагинированный список вычислительных узлов с актуальными capabilities и метриками ресурсов.',
   })
   @ApiResponse({
     status: 200,
@@ -63,18 +65,18 @@ export class WorkersController {
   }
 
   /**
-   * Состояние очереди воркеров (из последних heartbeat): активные задачи, список taskId в работе.
+   * Состояние очереди воркеров (из последних heartbeat): активные задачи, ресурсы и capabilities.
    */
   @Get('queue-state')
   @ApiOperation({
     summary: 'Состояние очереди воркеров',
     description:
-      'Возвращает по каждому подключённому воркеру: activeJobs, runningTaskIds, lastSeenAt, maxQueue. ' +
-      'Данные обновляются из heartbeat.',
+      'Возвращает по каждому подключённому воркеру: activeJobs, runningTaskIds, lastSeenAt, maxQueue, capabilities и метрики ресурсов.',
   })
   @ApiResponse({
     status: 200,
     description: 'Состояние очередей по нодам',
+    type: WorkersQueueStateResponseDto,
   })
   getQueueState(): { nodes: WorkerQueueStateDto[] } {
     const nodes = this.workersService.getNodeStatesForMonitoring();
@@ -85,8 +87,34 @@ export class WorkersController {
         runningTaskIds: n.runningTaskIds,
         lastSeenAt: n.lastSeenAt,
         maxQueue: n.maxQueue,
+        capabilities: n.capabilities,
+        memRssMb: n.metrics?.mem_rss_mb ?? null,
+        memPct: n.metrics?.mem_pct ?? null,
+        memTotalMb: n.metrics?.mem_total_mb ?? null,
+        cpuCores: n.metrics?.cpu_cores ?? null,
+        onnxThreads: n.metrics?.onnx_threads ?? null,
+        version: n.version,
       })),
     };
+  }
+
+  /**
+   * Сводные возможности кластера (онлайн-воркеры, слоты, доступность диаризации, модели).
+   */
+  @Get('capabilities')
+  @ApiOperation({
+    summary: 'Возможности кластера воркеров',
+    description:
+      'Возвращает сводку по онлайн-воркерам, слотам обработки, доступности диаризации и поддерживаемым ASR-моделям.',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'Возможности кластера',
+    type: ClusterCapabilitiesDto,
+  })
+  async getCapabilities(): Promise<ClusterCapabilitiesDto> {
+    const caps = await this.workersService.getClusterCapabilities();
+    return Object.assign(new ClusterCapabilitiesDto(), caps);
   }
 
   /**
@@ -97,10 +125,7 @@ export class WorkersController {
   @ApiOperation({
     summary: 'Создать новый воркер',
     description:
-      'Ручное создание сущности воркера(вычислительного узла) администратором базы. ' +
-      'Обычно воркеры регистрируются автоматически по веб-сокетам, ' +
-      'но этот эндпоинт позволяет добавить запись при необходимости. Требует права администратора. ' +
-      'Поле nodeId обязательно.',
+      'Ручное создание сущности воркера (вычислительного узла) администратором. Требует GlobalRole.ADMIN.',
   })
   @ApiResponse({
     status: 201,

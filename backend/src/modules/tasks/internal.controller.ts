@@ -1,24 +1,41 @@
 import {
   Controller,
+  ForbiddenException,
   Get,
-  HttpException,
-  HttpStatus,
+  Headers,
+  Logger,
+  NotFoundException,
   Param,
-  Query,
   Res,
+  UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { ApiOperation, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger';
+import {
+  ApiBearerAuth,
+  ApiOperation,
+  ApiResponse,
+  ApiTags,
+} from '@nestjs/swagger';
 import type { Response } from 'express';
 import { createReadStream, existsSync } from 'fs';
+import * as path from 'path';
+import {
+  extractBearerToken,
+  isPathInsideDir,
+  timingSafeCompare,
+} from '../../core/utils/crypto.util';
 import { TasksService } from './services/tasks.service';
 
 /**
- * Внутренний контроллер для служебных эндпоинтов, не требующих JWT авторизации
+ * Внутренний контроллер для скачивания локальных аудиофайлов воркерами.
+ * Авторизация строго через заголовок Authorization: Bearer <NODE_TOKEN> (без ?token=).
  */
 @ApiTags('Внутренние')
+@ApiBearerAuth()
 @Controller('api/internal')
 export class InternalController {
+  private readonly logger = new Logger(InternalController.name);
+
   constructor(
     private readonly tasksService: TasksService,
     private readonly configService: ConfigService,
@@ -26,76 +43,90 @@ export class InternalController {
 
   @Get('files/:taskId')
   @ApiOperation({
-    summary: 'Скачать аудиофайл задачи',
+    summary: 'Скачать аудиофайл задачи (для воркера)',
     description:
-      '**Флоу работы**: Этот эндпоинт вызывается воркером ПОСЛЕ получения события о новой задаче. ' +
-      'Воркер с помощью переданного секретного токена скачивает бинарный файл себе на физический диск, ' +
-      'а затем уже начинает прогон ML-модели для расшифровки. ' +
-      'Необходимо обязательно передавать NODE_TOKEN в виде query-параметра token.',
-  })
-  @ApiQuery({
-    name: 'token',
-    description: 'Секретный токен',
-    required: true,
-    example: 'secret_node_token',
+      'Вызывается воркером после получения task_offer с auth_required=true. ' +
+      'Требуется заголовок Authorization: Bearer <NODE_TOKEN>. Передача токена в query-параметрах запрещена.',
   })
   @ApiResponse({
     status: 200,
-    description: 'Аудиофайл в формате octet-stream',
+    description: 'Аудиофайл в формате application/octet-stream',
+  })
+  @ApiResponse({
+    status: 401,
+    description: 'Отсутствует заголовок Authorization: Bearer <NODE_TOKEN>',
   })
   @ApiResponse({
     status: 403,
-    description: 'Недопустимый токен (invalid token)',
-    content: {
-      'application/json': {
-        example: {
-          statusCode: 403,
-          message: 'invalid token',
-        },
-      },
-    },
+    description: 'Недействительный NODE_TOKEN или запрещённый путь к файлу',
   })
   @ApiResponse({
     status: 404,
-    description: 'Файл не найден',
-    content: {
-      'application/json': {
-        example: {
-          statusCode: 404,
-          message: 'file not found',
-        },
-      },
-    },
+    description: 'Задача или файл не найдены',
   })
   async downloadFile(
     @Param('taskId') taskId: string,
-    @Query('token') token: string,
+    @Headers('authorization') authHeader: string | undefined,
     @Res() res: Response,
-  ) {
-    if (token !== this.configService.get('NODE_TOKEN')) {
-      throw new HttpException('invalid token', HttpStatus.FORBIDDEN);
+  ): Promise<void> {
+    const providedToken = extractBearerToken(authHeader);
+    if (!providedToken) {
+      throw new UnauthorizedException(
+        'Missing Authorization: Bearer <NODE_TOKEN> header',
+      );
+    }
+
+    const expectedToken = this.configService.get<string>('NODE_TOKEN');
+    if (!timingSafeCompare(providedToken, expectedToken)) {
+      throw new ForbiddenException('Invalid node token');
     }
 
     const task = await this.tasksService.findByTaskId(taskId);
     if (!task) {
-      throw new HttpException('task not found', HttpStatus.NOT_FOUND);
+      throw new NotFoundException('Task not found');
     }
     if (!task.filePath) {
-      throw new HttpException(
-        'file not found (no file path)',
-        HttpStatus.NOT_FOUND,
-      );
+      throw new NotFoundException('File not found (no file path)');
     }
 
-    if (!existsSync(task.filePath)) {
-      throw new HttpException('file missing on disk', HttpStatus.NOT_FOUND);
+    const uploadDir =
+      this.configService.get<string>('UPLOAD_DIR') || './uploads';
+    if (!isPathInsideDir(task.filePath, uploadDir)) {
+      throw new ForbiddenException('Invalid file path');
+    }
+
+    const resolvedPath = path.resolve(task.filePath);
+    if (!existsSync(resolvedPath)) {
+      throw new NotFoundException('File missing on disk');
     }
 
     res.set({
       'Content-Type': 'application/octet-stream',
     });
 
-    const fileStream = createReadStream(task.filePath);
+    const fileStream = createReadStream(resolvedPath);
+    fileStream.on('error', (err: NodeJS.ErrnoException) => {
+      this.logger.warn(
+        `Ошибка чтения файла задачи ${taskId} (${resolvedPath}): ${err.message}`,
+      );
+      if (!res.headersSent) {
+        const status = err.code === 'ENOENT' ? 404 : 500;
+        res.status(status).json({
+          statusCode: status,
+          message:
+            err.code === 'ENOENT'
+              ? 'File missing on disk'
+              : 'File stream error',
+        });
+      } else {
+        res.destroy();
+      }
+    });
+    res.on('close', () => {
+      if (!fileStream.destroyed) {
+        fileStream.destroy();
+      }
+    });
     fileStream.pipe(res);
   }
 }

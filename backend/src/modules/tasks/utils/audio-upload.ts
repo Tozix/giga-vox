@@ -1,6 +1,7 @@
 import { BadRequestException } from '@nestjs/common';
 import type { MulterOptions } from '@nestjs/platform-express/multer/interfaces/multer-options.interface';
 import { randomUUID } from 'crypto';
+import { mkdirSync } from 'fs';
 import { diskStorage } from 'multer';
 import { extname } from 'path';
 
@@ -25,6 +26,21 @@ const ALLOWED_NON_AUDIO_MIMES = new Set<string>([
   'application/ogg',
   'application/octet-stream',
 ]);
+
+export const AUDIO_EXTENSION_TO_MIME: Record<string, string> = {
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
+  '.oga': 'audio/ogg',
+  '.opus': 'audio/opus',
+  '.m4a': 'audio/mp4',
+  '.mp4': 'audio/mp4',
+  '.flac': 'audio/flac',
+  '.webm': 'audio/webm',
+  '.aac': 'audio/aac',
+  '.wma': 'audio/x-ms-wma',
+  '.amr': 'audio/amr',
+};
 
 export interface UploadFileMeta {
   originalname: string;
@@ -58,11 +74,19 @@ export function audioFileFilter(
 }
 
 export function createAudioUploadOptions(): MulterOptions {
+  const uploadDir = process.env.UPLOAD_DIR || './uploads';
   return {
-    limits: { fileSize: 100 * 1024 * 1024 }, // 100 МБ
+    limits: { fileSize: 200 * 1024 * 1024 }, // 200 МБ
     fileFilter: audioFileFilter,
     storage: diskStorage({
-      destination: './uploads',
+      destination: (_req, _file, cb) => {
+        try {
+          mkdirSync(uploadDir, { recursive: true });
+          cb(null, uploadDir);
+        } catch (err) {
+          cb(err as Error, uploadDir);
+        }
+      },
       filename: (_req, file, cb) => {
         const randomName = randomUUID();
         cb(null, `${randomName}${extname(file.originalname).toLowerCase()}`);

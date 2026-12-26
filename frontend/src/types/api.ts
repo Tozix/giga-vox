@@ -14,6 +14,18 @@ export interface ProfileResponse {
   tokenId: string | null
 }
 
+// Health
+export interface HealthResponse {
+  status: 'healthy' | 'degraded'
+  scheduler_running: boolean
+  online_slaves: number
+  slave_ids: string[]
+  db: 'up' | 'down'
+  onlineWorkers: number
+  diarizationAvailable: boolean
+  diarizationFeatureEnabled: boolean
+}
+
 // Tokens
 export interface ApiToken {
   id: string
@@ -38,31 +50,135 @@ export interface TokensPaginateResponse {
   total: number
 }
 
-// Tasks
+// Workers & Capabilities
+export type WorkerDiarizationReason =
+  | 'disabled_at_build'
+  | 'disabled_by_config'
+  | 'models_missing'
+  | 'init_failed'
+  | null
+
+export type ClusterDiarizationReason =
+  | 'disabled_by_feature_flag'
+  | 'no_online_workers'
+  | 'no_capable_worker'
+  | null
+
+export interface WorkerCapabilities {
+  engine: string
+  runtime: string
+  device: string
+  models: string[]
+  default_model: string
+  diarization: boolean
+  diarization_build: boolean
+  diarization_enabled: boolean
+  diarization_reason: WorkerDiarizationReason
+  voiceprints: boolean
+  vad: string
+  max_concurrent_jobs: number
+}
+
+export interface WorkerResources {
+  active_jobs: number
+  max_queue: number
+  max_concurrent_jobs: number
+  cpu_cores: number
+  onnx_threads: number
+  ffmpeg_threads: number
+  mem_total_mb: number
+  mem_rss_mb: number
+  mem_pct: number
+  uptime_sec: number
+}
+
+export interface ClusterCapabilitiesResponse {
+  onlineWorkers: number
+  totalSlots: number
+  availableSlots: number
+  diarizationAvailable: boolean
+  diarizationFeatureEnabled: boolean
+  diarizationReason: ClusterDiarizationReason
+  models: string[]
+  defaultModel: string
+}
+
+export interface WorkerNode {
+  id: string
+  nodeId: string
+  status: 'ONLINE' | 'OFFLINE' | 'DRAINING'
+  capacityCpu: number | null
+  capacityMemMb: number | null
+  maxQueue: number
+  activeJobs: number
+  lastSeenAt: string
+  version: string | null
+  isMaster: boolean
+  registeredAt: string
+  capabilities?: WorkerCapabilities | null
+  metrics?: WorkerResources | null
+}
+
+export interface WorkersPaginateResponse {
+  data: WorkerNode[]
+  total: number
+}
+
+export interface WorkerQueueState {
+  nodeId: string
+  activeJobs: number
+  runningTaskIds: string[]
+  lastSeenAt: string
+  maxQueue: number
+  capabilities?: WorkerCapabilities | null
+  memRssMb?: number | null
+  memPct?: number | null
+  memTotalMb?: number | null
+  cpuCores?: number | null
+  onnxThreads?: number | null
+  version?: string | null
+}
+
+export interface QueueStateResponse {
+  nodes: WorkerQueueState[]
+}
+
+// Tasks & Events
 export type TaskStatus = 'PENDING' | 'PROCESSING' | 'COMPLETED' | 'FAILED'
 
-export type AsrModel = 'v4_rnnt' | 'v4_ctc' | 'multilingual_v2_rnnt'
+export type TaskEventType =
+  | 'CREATED'
+  | 'ASSIGNED'
+  | 'REASSIGNED'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'LEASE_EXPIRED'
 
-export type LegacyAsrModel =
-  | 'v2_ctc'
-  | 'v2_rnnt'
-  | 'v3_ctc'
-  | 'v3_rnnt'
-  | 'v3_e2e_ctc'
-  | 'v3_e2e_rnnt'
+export type TaskStage =
+  | 'downloading'
+  | 'converting'
+  | 'vad'
+  | 'diarization'
+  | 'transcribing'
+  | 'saving_result'
+  | string
 
-export const DEFAULT_ASR_MODEL: AsrModel = 'v4_rnnt'
+export type AsrModel = 'v4_rnnt' | 'v4_ctc' | string
 
-export const E2E_MODELS: string[] = [
-  'v4_rnnt',
-  'v4_ctc',
-  'multilingual_v2_rnnt',
-  'v3_e2e_ctc',
-  'v3_e2e_rnnt',
-]
+export type PunctuationMode = 'none' | 'basic' | 'pro' | 'e2e'
 
-export function isE2EModel(model: string | undefined): boolean {
-  return model !== undefined && E2E_MODELS.includes(model)
+export type SpeakerMode = 'fixed_2' | 'auto'
+
+export const DEFAULT_ASR_MODEL = 'v4_rnnt'
+
+export interface TaskEvent {
+  id?: string
+  taskId?: string
+  eventType: TaskEventType
+  fromNode?: string | null
+  toNode?: string | null
+  reason?: string | null
+  createdAt: string
 }
 
 export interface CreateTaskRequest {
@@ -70,9 +186,58 @@ export interface CreateTaskRequest {
   model?: string
   punctuationMode?: string
   diarizationEnabled?: boolean
-  speakerMode?: string
+  speakerMode?: SpeakerMode
   numSpeakers?: number
   maxSpeakers?: number
+}
+
+export interface DiarizationSegment {
+  start: number
+  end: number
+  speaker: string
+  role?: 'operator' | 'client' | string
+  text: string | null
+}
+
+export interface ExtendedResult {
+  raw_text: string
+  normalized_text: string
+  speaker_text: string
+  speaker_text_with_timestamps: string
+  model_requested?: string
+  model_resolved?: string
+  punctuation_mode?: string
+  segments: DiarizationSegment[]
+  merged_segments?: DiarizationSegment[]
+  diarization?: {
+    enabled: boolean
+    backend: string | null
+    selected_backend: string | null
+    pipeline: string
+    mode: string
+    num_speakers: number | null
+    max_speakers: number | null
+    diarization_segments_count: number
+    assigned_segments_count: number
+    fallback_reason: string | null
+    runtime_profile?: {
+      engine?: string
+      runtime?: string
+      device?: string
+      arch?: string
+      onnx_threads?: number
+    }
+  }
+  role_labeling?: {
+    mode: string
+    roles: Array<{
+      speaker_id?: number
+      speaker?: string
+      role: string
+      confidence?: number
+      source?: string
+    }>
+  }
 }
 
 export interface TaskResponse {
@@ -84,7 +249,7 @@ export interface TaskResponse {
   startedAt?: string | null
   assignedNodeId?: string | null
   progressPct?: number | null
-  lastStage?: string | null
+  lastStage?: TaskStage | null
   errorMessage?: string | null
   audioUrl?: string | null
   filePath?: string | null
@@ -92,8 +257,11 @@ export interface TaskResponse {
   durationSeconds?: number | null
   processingTime?: number | null
   textLength?: number | null
+  attempt?: number
+  maxAttempts?: number
   taskParams?: CreateTaskRequest | null
   extendedResult?: ExtendedResult | null
+  events?: TaskEvent[]
   tokenName?: string | null
   tokenValue?: string | null
 }
@@ -108,55 +276,7 @@ export interface TaskStatsResponse {
   completed: number
   failed: number
   pending: number
-}
-
-// Statistics
-export interface DailyStatistics {
-  date: string
-  requests: number
-  audio_minutes: number
-  text_characters: number
-}
-
-export interface TokenStatistics {
-  total_requests: number
-  total_audio_minutes: number
-  total_text_characters: number
-  total_tasks: number
-  completed_tasks: number
-  daily_statistics: DailyStatistics[]
-}
-
-// Workers
-export interface WorkerNode {
-  id: string
-  nodeId: string
-  status: 'ONLINE' | 'OFFLINE' | 'DRAINING'
-  capacityCpu: number | null
-  capacityMemMb: number | null
-  maxQueue: number
-  activeJobs: number
-  lastSeenAt: string
-  version: string | null
-  isMaster: boolean
-  registeredAt: string
-}
-
-export interface WorkersPaginateResponse {
-  data: WorkerNode[]
-  total: number
-}
-
-export interface WorkerQueueState {
-  nodeId: string
-  activeJobs: number
-  runningTaskIds: string[]
-  lastSeenAt: string
-  maxQueue: number
-}
-
-export interface QueueStateResponse {
-  nodes: WorkerQueueState[]
+  processing?: number
 }
 
 export interface MonitoringSummaryResponse {
@@ -170,92 +290,49 @@ export interface MonitoringSummaryResponse {
   }
 }
 
-export type PunctuationMode = 'none' | 'basic' | 'pro'
-
-// Diarization segment
-export interface DiarizationSegment {
-  start: number
-  end: number
-  speaker: string
-  text: string | null
+// Statistics
+export interface DailyStatistics {
+  date: string
+  requests: number
+  audio_minutes: number
+  text_characters: number
 }
 
-// Extended result with diarization data
-export interface ExtendedResult {
-  raw_text: string
-  normalized_text: string
-  speaker_text: string
-  speaker_text_with_timestamps: string
-  segments: DiarizationSegment[]
-  merged_segments?: DiarizationSegment[]
-  diarization: {
-    enabled: boolean
-    backend: string | null
-    selected_backend: string | null
-    pipeline: string
-    mode: string
-    num_speakers: number | null
-    max_speakers: number | null
-    diarization_segments_count: number
-    assigned_segments_count: number
-    turn_profile?: {
-      median_turn_sec: number
-      p25_turn_sec: number
-      short_turn_ratio: number
-      turns_per_min: number
-      avg_turn_sec: number
-    }
-    candidate_scores?: Array<{
-      backend: string
-      score: number
-      segments: number
-      time_sec: number
-      selected?: boolean
-      skipped?: boolean
-      error?: string
-    }>
-    audio_profile?: {
-      duration_sec: number
-      channels: number
-      sample_rate: number
-      telephony_like: boolean
-      speech_ratio?: number
-      short_speech_ratio?: number
-      speech_fragments_per_min?: number
-    }
-    runtime_profile?: {
-      arch: string
-      has_cuda: boolean
-      pyannote_audio_device: string
-      availability: Record<
-        string,
-        { available: boolean; reason: string }
-      >
-    }
-    fallback_reason: string | null
-    profile: string | null
-    preprocessing_profile: string
-    exclusive_diarization_used: boolean
-    exclusive_segments_count: number
-    pyannote_audio_diagnostics?: {
-      is_v4: boolean
-      regular_segments_count: number
-      exclusive_segments_count: number
-      timeline_choice: string
-      use_exclusive_config: boolean
-      model_id: string
-      device: string
-      local_model: boolean
-    }
-  }
-  role_labeling?: {
-    mode: string
-    roles: Array<{
-      speaker_id: number
-      role: string
-      confidence: number
-      source: string
-      confidence_breakdown?: Record<string, unknown>
-    }>
-  }
+export interface TokenStatistics {
+  total_requests?: number
+  total_audio_minutes?: number
+  total_text_characters?: number
+  total_characters?: number
+  total_tasks?: number
+  completed_tasks?: number
+  daily_statistics?: DailyStatistics[]
+}
+
+// SSE Event Payloads
+export interface SseTaskUpdatedEvent {
+  taskId: string
+  status: TaskStatus
+  progressPct: number | null
+  lastStage: TaskStage | null
+  assignedNodeId: string | null
+  durationSeconds: number | null
+  errorMessage: string | null
+  updatedAt: string
+}
+
+export interface SseTaskEventPayload {
+  taskId: string
+  eventType: TaskEventType
+  fromNode: string | null
+  toNode: string | null
+  reason: string | null
+  createdAt: string
+}
+
+export interface SseWorkersUpdatedEvent {
+  onlineWorkers: number
+  totalSlots: number
+  availableSlots: number
+  diarizationAvailable: boolean
+  diarizationFeatureEnabled: boolean
 }

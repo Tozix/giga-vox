@@ -4,39 +4,65 @@ services:
       context: ./backend
       dockerfile: Dockerfile
     env_file:
-      - ./backend/.env
+      - path: ./backend/.env
+        required: false
     ports:
-      - "4545:3000"
+      - "${MASTER_HOST_PORT:-4545}:3000"
     environment:
-      - PORT=3000
+      - NODE_ENV=${NODE_ENV:-production}
+      - PORT=${PORT:-3000}
+      - DATABASE_URL=postgresql://${POSTGRES_USER:-gigavox}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-gigavox}?schema=public
+      - DIARIZATION_FEATURE_ENABLED=${DIARIZATION_FEATURE_ENABLED:-false}
+      - NODE_TOKEN=${NODE_TOKEN:?set NODE_TOKEN in .env}
+      - JWT_SECRET=${JWT_SECRET:?set JWT_SECRET in .env}
+      - ADMIN_USERNAME=${ADMIN_USERNAME:-admin}
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:?set ADMIN_PASSWORD in .env}
+      - API_PUBLIC_URL
+      - CORS_ORIGINS
+      - JWT_EXPIRES_IN
+      - UPLOAD_DIR
+    volumes:
+      - master_uploads:/app/uploads
     depends_on:
-      db:
+      postgres:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/api/health >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    restart: unless-stopped
     networks:
       - gigavox_net
 
-  db:
-    image: postgres:15-alpine
+  postgres:
+    image: postgres:17-alpine
     environment:
-      - POSTGRES_USER=user
-      - POSTGRES_PASSWORD=password
-      - POSTGRES_DB=gigavox
+      - POSTGRES_USER=${POSTGRES_USER:-gigavox}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      - POSTGRES_DB=${POSTGRES_DB:-gigavox}
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U user -d gigavox"]
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 5s
       timeout: 5s
       retries: 5
+    restart: unless-stopped
     networks:
-      - gigavox_net
+      gigavox_net:
+        aliases:
+          - db
 
   adminer:
-    image: adminer
+    image: adminer:latest
+    profiles:
+      - debug
     ports:
-      - "3381:8080"
+      - "${ADMINER_HOST_PORT:-3381}:8080"
     depends_on:
-      db:
+      postgres:
         condition: service_healthy
     networks:
       - gigavox_net
@@ -47,3 +73,4 @@ networks:
 
 volumes:
   postgres_data:
+  master_uploads:

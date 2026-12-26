@@ -1,14 +1,18 @@
+import axios, { type AxiosError, type AxiosInstance, type AxiosProgressEvent } from 'axios'
 import { config } from '@/config'
 import type {
   ApiToken,
+  AsrModel,
+  ClusterCapabilitiesResponse,
   CreateTokenRequest,
+  HealthResponse,
   LoginRequest,
   LoginResponse,
   MonitoringSummaryResponse,
-  PunctuationMode,
-  AsrModel,
   ProfileResponse,
+  PunctuationMode,
   QueueStateResponse,
+  SpeakerMode,
   TaskResponse,
   TaskStatsResponse,
   TasksPaginateResponse,
@@ -17,8 +21,63 @@ import type {
   UpdateTokenRequest,
   WorkersPaginateResponse,
 } from '@/types/api'
-import { isE2EModel } from '@/types/api'
-import axios, { type AxiosError, type AxiosInstance } from 'axios'
+
+export interface SubmitTaskOptions {
+  audioUrl?: string
+  model?: AsrModel
+  punctuationMode?: PunctuationMode
+  diarizationEnabled?: boolean
+  speakerMode?: SpeakerMode
+  numSpeakers?: number
+  maxSpeakers?: number
+  onUploadProgress?: (percent: number) => void
+}
+
+interface ApiErrorPayload {
+  message?: string | string[]
+  code?: string
+  error?: string
+}
+
+export function extractApiError(error: unknown, fallback = 'Произошла ошибка при обращении к серверу'): string {
+  if (axios.isAxiosError<ApiErrorPayload>(error)) {
+    const data = error.response?.data
+    if (data?.code === 'DIARIZATION_DISABLED') {
+      return 'Диаризация отключена на сервере (DIARIZATION_FEATURE_ENABLED=false)'
+    }
+    if (data?.code === 'DIARIZATION_UNAVAILABLE') {
+      return 'Нет онлайн-воркеров с поддержкой диаризации'
+    }
+    if (Array.isArray(data?.message) && data.message.length > 0) {
+      return data.message.join('. ')
+    }
+    if (typeof data?.message === 'string' && data.message.trim().length > 0) {
+      return data.message
+    }
+    if (error.response?.status === 401) {
+      return 'Сессия истекла или неверные учётные данные'
+    }
+    if (error.response?.status === 403) {
+      return 'Недостаточно прав для выполнения действия'
+    }
+    if (error.response?.status === 409) {
+      return 'Похожая задача уже обрабатывается в очереди'
+    }
+    if (error.response?.status === 413) {
+      return 'Файл превышает максимально допустимый размер'
+    }
+    if (error.code === 'ECONNABORTED') {
+      return 'Превышено время ожидания ответа сервера'
+    }
+    if (!error.response) {
+      return 'Сервер недоступен. Проверьте подключение к API'
+    }
+  }
+  if (error instanceof Error && error.message) {
+    return error.message
+  }
+  return fallback
+}
 
 class ApiService {
   private api: AxiosInstance
@@ -50,6 +109,16 @@ class ApiService {
     )
   }
 
+  getAuthToken(): string | null {
+    return localStorage.getItem('admin_token')
+  }
+
+  // ── Health ────────────────────────────────────────────
+  async getHealth(): Promise<HealthResponse> {
+    const res = await this.api.get<HealthResponse>('/api/health')
+    return res.data
+  }
+
   // ── Auth ──────────────────────────────────────────────
   async login(data: LoginRequest): Promise<LoginResponse> {
     const res = await this.api.post<LoginResponse>('/api/v1/auth/login', data)
@@ -59,6 +128,14 @@ class ApiService {
   async getProfile(): Promise<ProfileResponse> {
     const res = await this.api.get<ProfileResponse>('/api/v1/auth/profile')
     return res.data
+  }
+
+  async logout(): Promise<void> {
+    try {
+      await this.api.post('/api/v1/auth/logout')
+    } catch {
+      // Logout is stateless on client; ignore network errors
+    }
   }
 
   // ── Tokens ────────────────────────────────────────────
@@ -92,28 +169,15 @@ class ApiService {
   }
 
   // ── Transcription ─────────────────────────────────────
-  async submitTask(
-    file: File | null,
-    opts: {
-      audioUrl?: string
-      model?: AsrModel
-      punctuationMode?: PunctuationMode
-      diarizationEnabled?: boolean
-      speakerMode?: 'fixed_2' | 'auto'
-      numSpeakers?: number
-      maxSpeakers?: number
-    },
-  ): Promise<TaskResponse> {
+  async submitTask(file: File | null, opts: SubmitTaskOptions): Promise<TaskResponse> {
     const formData = new FormData()
     if (file) formData.append('file', file)
     if (opts.audioUrl) formData.append('audioUrl', opts.audioUrl)
     if (opts.model) formData.append('model', opts.model)
     if (opts.punctuationMode) {
       formData.append('punctuationMode', opts.punctuationMode)
-    } else if (!isE2EModel(opts.model)) {
-      formData.append('punctuationMode', 'basic')
     }
-    formData.append('diarizationEnabled', String(!!opts.diarizationEnabled))
+    formData.append('diarizationEnabled', String(Boolean(opts.diarizationEnabled)))
     if (opts.diarizationEnabled) {
       formData.append('speakerMode', opts.speakerMode ?? 'fixed_2')
       if (opts.numSpeakers != null) formData.append('numSpeakers', String(opts.numSpeakers))
@@ -122,13 +186,59 @@ class ApiService {
 
     const res = await this.api.post<TaskResponse>('/api/v1/transcription/submit', formData, {
       headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 180000,
+      onUploadProgress: (evt: AxiosProgressEvent) => {
+        if (evt.total && opts.onUploadProgress) {
+          const pct = Math.min(100, Math.round((evt.loaded / evt.total) * 100))
+          opts.onUploadProgress(pct)
+        }
+      },
     })
+    return res.data
+  }
+
+  async transcribeUrl(
+    opts: Omit<SubmitTaskOptions, 'onUploadProgress'> & { audioUrl: string },
+  ): Promise<TaskResponse> {
+    const payload: Record<string, unknown> = {
+      audio_url: opts.audioUrl,
+      diarization_enabled: Boolean(opts.diarizationEnabled),
+    }
+    if (opts.model !== undefined) payload.model = opts.model
+    if (opts.punctuationMode !== undefined) payload.punctuation_mode = opts.punctuationMode
+    if (opts.diarizationEnabled) {
+      payload.speaker_mode = opts.speakerMode ?? 'fixed_2'
+      if (opts.numSpeakers != null) payload.num_speakers = opts.numSpeakers
+      if (opts.maxSpeakers != null) payload.max_speakers = opts.maxSpeakers
+    }
+
+    const res = await this.api.post<TaskResponse>('/api/v1/transcription/transcribe/url', payload)
     return res.data
   }
 
   async getTask(taskId: string): Promise<TaskResponse> {
     const res = await this.api.get<TaskResponse>(`/api/v1/transcription/task/${taskId}`)
     return res.data
+  }
+
+  async retryTask(taskId: string): Promise<TaskResponse> {
+    const res = await this.api.post<TaskResponse>(`/api/v1/transcription/task/${taskId}/retry`)
+    return res.data
+  }
+
+  async fetchTaskAudioBlob(taskId: string, signal?: AbortSignal): Promise<Blob | null> {
+    try {
+      const res = await this.api.get<Blob>(`/api/v1/transcription/task/${taskId}/audio`, {
+        responseType: 'blob',
+        signal,
+      })
+      return res.data
+    } catch (err) {
+      if (axios.isAxiosError(err) && err.response?.status === 404) {
+        return null
+      }
+      throw err
+    }
   }
 
   async getHistory(page = 1, limit = 20, status?: string): Promise<TasksPaginateResponse> {
@@ -146,7 +256,6 @@ class ApiService {
   async getAllTasks(page = 1, limit = 100, status?: string): Promise<TasksPaginateResponse> {
     const res = await this.api.get<TasksPaginateResponse>('/api/v1/transcription/all', {
       params: { page, limit, ...(status ? { status } : {}) },
-      timeout: 30000,
     })
     return res.data
   }
@@ -163,9 +272,12 @@ class ApiService {
   }
 
   async getQueueState(): Promise<QueueStateResponse> {
-    const res = await this.api.get<QueueStateResponse>('/api/v1/workers/queue-state', {
-      timeout: 30000,
-    })
+    const res = await this.api.get<QueueStateResponse>('/api/v1/workers/queue-state')
+    return res.data
+  }
+
+  async getClusterCapabilities(): Promise<ClusterCapabilitiesResponse> {
+    const res = await this.api.get<ClusterCapabilitiesResponse>('/api/v1/workers/capabilities')
     return res.data
   }
 }

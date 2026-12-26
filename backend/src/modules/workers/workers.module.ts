@@ -1,4 +1,4 @@
-import { Module } from '@nestjs/common';
+import { forwardRef, Module } from '@nestjs/common';
 import { ScheduleModule } from '@nestjs/schedule';
 import { TasksModule } from '../tasks/tasks.module';
 import { TaskScheduler } from './services/task.scheduler';
@@ -7,7 +7,7 @@ import { WorkersService } from './services/workers.service';
 import { WorkersController } from './workers.controller';
 
 @Module({
-  imports: [TasksModule, ScheduleModule.forRoot()],
+  imports: [forwardRef(() => TasksModule), ScheduleModule.forRoot()],
   providers: [WorkersService, WorkersGateway, TaskScheduler],
   controllers: [WorkersController],
   exports: [WorkersService, WorkersGateway],

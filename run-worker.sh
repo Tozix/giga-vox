@@ -6,50 +6,71 @@ WORKER_DIR="$SCRIPT_DIR/worker"
 
 cd "$WORKER_DIR"
 
-VENV_DIR=".venv"
+echo "============================================"
+echo " Giga-Vox Go CPU Worker — Local Run         "
+echo "============================================"
 
-echo "======================================="
-echo " Giga-Vox Worker — Local Run (venv)    "
-echo "======================================="
-
-if [ ! -d "$VENV_DIR" ]; then
-  echo "-> Creating virtual environment..."
-  python3 -m venv "$VENV_DIR"
+if ! command -v go >/dev/null 2>&1; then
+  echo "ERROR: Go 1.26+ is required to run the worker locally." >&2
+  exit 1
 fi
 
-echo "-> Activating virtual environment..."
-# shellcheck disable=SC1091
-source "$VENV_DIR/bin/activate"
-
-HASH_FILE="$VENV_DIR/.requirements.hash"
-CURRENT_HASH=$(md5sum requirements.txt | cut -d' ' -f1)
-
-if [ ! -f "$HASH_FILE" ] || [ "$(cat "$HASH_FILE")" != "$CURRENT_HASH" ]; then
-  echo "-> Installing / updating dependencies (changes detected)..."
-  pip install --quiet --upgrade pip
-  pip install --quiet -r requirements.txt
-  echo "$CURRENT_HASH" > "$HASH_FILE"
-else
-  echo "-> Dependencies are up to date (no changes in requirements.txt)."
+if ! command -v ffmpeg >/dev/null 2>&1; then
+  echo "ERROR: ffmpeg is required in PATH for audio conversion." >&2
+  exit 1
 fi
 
-if [ -f .env ]; then
-  echo "-> .env file found, worker will load it automatically"
-else
+if [ ! -f .env ]; then
   echo "!!"
   echo "!! No .env file found in $WORKER_DIR"
-  echo "!! Create worker/.env with the following variables:"
+  echo "!! Copy worker/.env.example to worker/.env and set at least:"
   echo "!!"
-  echo "!!   MASTER_WS_URL=http://localhost:3000"
-  echo "!!   NODE_TOKEN=change_me_node_secret"
+  echo "!!   MASTER_WS_URL=ws://localhost:3000/ws/node"
+  echo "!!   NODE_TOKEN=<same secret as backend NODE_TOKEN>"
   echo "!!   NODE_ID=worker-local-1"
-  echo "!!   LOG_LEVEL=INFO"
+  echo "!!   ENVIRONMENT=development"
   echo "!!"
+fi
+
+export MODELS_DIR="${MODELS_DIR:-$WORKER_DIR/models}"
+export VOICEPRINT_DIR="${VOICEPRINT_DIR:-$WORKER_DIR/voiceprints}"
+mkdir -p "$MODELS_DIR" "$VOICEPRINT_DIR"
+
+BUILD_TAGS=()
+DOWNLOAD_FLAGS=(--dir "$MODELS_DIR")
+if [ "${ENABLE_DIARIZATION:-false}" = "true" ]; then
+  BUILD_TAGS=(-tags diarization)
+  DOWNLOAD_FLAGS+=(--diarization)
+fi
+
+if [ ! -f "$MODELS_DIR/silero_vad.onnx" ] || [ -z "$(find "$MODELS_DIR" -maxdepth 2 -name '*encoder*.onnx' -print -quit 2>/dev/null)" ]; then
+  echo "-> Models not found in $MODELS_DIR; building and running download-models..."
+  CGO_ENABLED=0 go build -o "$WORKER_DIR/download-models" ./cmd/download-models
+  "$WORKER_DIR/download-models" "${DOWNLOAD_FLAGS[@]}"
+fi
+
+echo "-> Building Go worker binary (CGO_ENABLED=1 ${BUILD_TAGS[*]:-})..."
+CGO_ENABLED=1 go build "${BUILD_TAGS[@]}" -o "$WORKER_DIR/worker" ./cmd/worker
+
+# Resolve sherpa-onnx shared libraries from Go module cache on Linux
+if [ "$(uname -s)" = "Linux" ]; then
+  ARCH="$(uname -m)"
+  case "$ARCH" in
+    x86_64)  LIB_TRIPLE="x86_64-unknown-linux-gnu" ;;
+    aarch64|arm64) LIB_TRIPLE="aarch64-unknown-linux-gnu" ;;
+    *) LIB_TRIPLE="" ;;
+  esac
+  if [ -n "$LIB_TRIPLE" ]; then
+    SHERPA_MOD_DIR="$(go list -m -f '{{.Dir}}' github.com/k2-fsa/sherpa-onnx-go-linux/v2 2>/dev/null || true)"
+    if [ -n "$SHERPA_MOD_DIR" ] && [ -d "$SHERPA_MOD_DIR/lib/$LIB_TRIPLE" ]; then
+      export LD_LIBRARY_PATH="$SHERPA_MOD_DIR/lib/$LIB_TRIPLE:${LD_LIBRARY_PATH:-}"
+    fi
+  fi
 fi
 
 echo ""
-echo "-> Starting worker (main.py)..."
+echo "-> Starting Giga-Vox Go CPU worker..."
 echo "   Press Ctrl+C to stop"
 echo ""
 
-python main.py
+exec "$WORKER_DIR/worker"
