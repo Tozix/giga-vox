@@ -1,6 +1,19 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
 import { Transform } from 'class-transformer';
-import { IsBoolean, IsInt, IsOptional, IsString, IsUrl } from 'class-validator';
+import {
+  IsBoolean,
+  IsIn,
+  IsInt,
+  IsOptional,
+  IsString,
+  IsUrl,
+} from 'class-validator';
+import {
+  DEFAULT_ASR_MODEL,
+  LEGACY_ASR_MODELS,
+  SUPPORTED_ASR_MODELS,
+  V4_ASR_MODELS,
+} from './asr-models';
 
 /**
  * Базовый DTO для задачи транскрибации.
@@ -26,10 +39,16 @@ export class TaskBaseDto {
 
   @ApiPropertyOptional({
     description:
-      'Название модели ASR. Доступные варианты: v2_ctc | v2_rnnt | v3_ctc | v3_rnnt | v3_e2e_ctc | v3_e2e_rnnt',
-    example: 'v2_rnnt',
+      `Название модели ASR. Рекомендуемые (GigaAM v4): ${V4_ASR_MODELS.join(' | ')}. ` +
+      `Устаревшие (legacy): ${LEGACY_ASR_MODELS.join(' | ')}`,
+    default: DEFAULT_ASR_MODEL,
+    example: DEFAULT_ASR_MODEL,
+    enum: [...SUPPORTED_ASR_MODELS],
   })
   @IsString({ message: 'Название модели должно быть строкой' })
+  @IsIn([...SUPPORTED_ASR_MODELS], {
+    message: `Неподдерживаемая модель ASR. Доступные: ${SUPPORTED_ASR_MODELS.join(', ')}`,
+  })
   @IsOptional()
   model?: string;
 

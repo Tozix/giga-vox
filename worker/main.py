@@ -538,6 +538,7 @@ def _worker_loop():
 
 def main():
     logger.info(f"Запуск Worker Node {NODE_ID}...")
+    config.validate_runtime_security()
     init_torch()
     run_preflight_check(config)
 

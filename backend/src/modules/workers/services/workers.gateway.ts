@@ -12,13 +12,33 @@ import {
 } from '@nestjs/websockets';
 import { TaskStatus } from '@prisma/client';
 import { Server, Socket } from 'socket.io';
+import { buildCorsOriginValidator } from '../../../core/config/cors.config';
 import {
   WORKERS_CONNECTED,
   WORKERS_DISCONNECT,
 } from '../../tasks/events/task.events';
-import { TasksService } from '../../tasks/services/tasks.service';
+import {
+  TasksService,
+  type TaskCompletionPayload,
+} from '../../tasks/services/tasks.service';
 import { TaskScheduler } from './task.scheduler';
-import { WorkersService } from './workers.service';
+import { WorkersService, type HeartbeatEventPayload } from './workers.service';
+
+interface TaskOfferDecisionPayload {
+  task_id?: string;
+}
+
+interface TaskProgressPayload {
+  task_id?: string;
+  progress_pct?: number;
+  stage?: string;
+  duration_seconds?: number;
+}
+
+interface TaskFailedPayload {
+  task_id?: string;
+  error?: string;
+}
 
 /**
  * WebSocket шлюз для взаимодействия с вычислительными узлами (воркерами).
@@ -26,7 +46,7 @@ import { WorkersService } from './workers.service';
  */
 @WebSocketGateway({
   cors: {
-    origin: '*',
+    origin: buildCorsOriginValidator(),
   },
   namespace: 'ws/node',
   pingTimeout: 600_000, // 10 минут
@@ -121,7 +141,7 @@ export class WorkersGateway
   @SubscribeMessage('heartbeat')
   async handleHeartbeat(
     @ConnectedSocket() client: Socket,
-    @MessageBody() data: any,
+    @MessageBody() data: HeartbeatEventPayload,
   ) {
     const nodeId = this.connections.get(client.id);
     if (nodeId) {
@@ -133,7 +153,7 @@ export class WorkersGateway
   @SubscribeMessage('task_accept')
   async handleTaskAccept(
     @ConnectedSocket() client: Socket,
-    @MessageBody() data: any,
+    @MessageBody() data: TaskOfferDecisionPayload,
   ) {
     const nodeId = this.connections.get(client.id);
     if (nodeId && data?.task_id != null) {
@@ -143,9 +163,9 @@ export class WorkersGateway
   }
 
   @SubscribeMessage('task_reject')
-  async handleTaskReject(
+  handleTaskReject(
     @ConnectedSocket() client: Socket,
-    @MessageBody() data: any,
+    @MessageBody() data: TaskOfferDecisionPayload,
   ) {
     const nodeId = this.connections.get(client.id);
     if (nodeId && data?.task_id != null) {
@@ -160,12 +180,12 @@ export class WorkersGateway
   @SubscribeMessage('task_progress')
   async handleTaskProgress(
     @ConnectedSocket() client: Socket,
-    @MessageBody() data: any,
+    @MessageBody() data: TaskProgressPayload,
   ) {
     const nodeId = this.connections.get(client.id);
     this.logger.debug(`Прогресс задачи от ${nodeId}: ${JSON.stringify(data)}`);
 
-    if (data.task_id && data.progress_pct !== undefined) {
+    if (data?.task_id && data.progress_pct !== undefined) {
       await this.tasksService.updateProgress(
         data.task_id,
         data.progress_pct,
@@ -182,12 +202,12 @@ export class WorkersGateway
   @SubscribeMessage('task_result')
   async handleTaskResult(
     @ConnectedSocket() client: Socket,
-    @MessageBody() data: any,
+    @MessageBody() data: TaskCompletionPayload,
   ) {
     const nodeId = this.connections.get(client.id);
-    this.logger.log(`Результаты задачи от ${nodeId}: ${data.task_id}`);
+    this.logger.log(`Результаты задачи от ${nodeId}: ${data?.task_id}`);
 
-    if (!data.task_id) return { ok: false, error: 'no task_id' };
+    if (!data?.task_id) return { ok: false, error: 'no task_id' };
 
     const taskMeta = await this.tasksService.getTaskStatus(data.task_id);
     if (!taskMeta) {
@@ -212,14 +232,14 @@ export class WorkersGateway
   @SubscribeMessage('task_failed')
   async handleTaskFailed(
     @ConnectedSocket() client: Socket,
-    @MessageBody() data: any,
+    @MessageBody() data: TaskFailedPayload,
   ) {
     const nodeId = this.connections.get(client.id);
     this.logger.error(
-      `Ошибка задачи от ${nodeId}: ${data.task_id} - ${data.error}`,
+      `Ошибка задачи от ${nodeId}: ${data?.task_id} - ${data?.error}`,
     );
 
-    if (!data.task_id) return { ok: false, error: 'no task_id' };
+    if (!data?.task_id) return { ok: false, error: 'no task_id' };
 
     const taskMeta = await this.tasksService.getTaskStatus(data.task_id);
     if (!taskMeta) {
@@ -233,7 +253,10 @@ export class WorkersGateway
       return { ok: true, task_id: data.task_id, skipped: true };
     }
 
-    await this.tasksService.failTask(data.task_id, data.error);
+    await this.tasksService.failTask(
+      data.task_id,
+      data.error ?? 'Unknown worker error',
+    );
     return { ok: true, task_id: data.task_id };
   }
 }

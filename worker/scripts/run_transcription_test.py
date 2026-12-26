@@ -51,7 +51,16 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--num-speakers", type=int, default=None)
     p.add_argument("--max-speakers", type=int, default=None)
-    p.add_argument("--model", type=str, default=None)
+    p.add_argument(
+        "--model",
+        type=str,
+        default=None,
+        choices=Config.ASR_MODELS,
+        help=(
+            f"Модель ASR (по умолчанию MODEL_TYPE={Config.MODEL_TYPE}; "
+            f"доступно: {', '.join(Config.ASR_MODELS)})"
+        ),
+    )
     p.add_argument(
         "--punctuation",
         type=str,

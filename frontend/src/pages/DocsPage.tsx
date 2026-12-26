@@ -23,6 +23,7 @@ const CodeBlock = ({ title, lang, children }: CodeBlockProps) => {
         <div className="flex items-center gap-2">
           <span className="text-[10px] uppercase tracking-wider text-gray-500">{lang}</span>
           <button
+            type="button"
             onClick={copy}
             className={`text-xs rounded px-2 py-0.5 transition-colors ${copied ? 'text-emerald-400' : 'text-gray-500 hover:text-gray-300'}`}
           >
@@ -105,6 +106,7 @@ export const DocsPage = () => {
             ['history', 'История задач'],
             ['stats', 'Статистика'],
             ['legacy', 'Совместимость (snake_case)'],
+            ['models', 'Справочник моделей'],
           ].map(([id, label]) => (
             <li key={id}>
               <a href={`#${id}`} className="text-gray-400 hover:text-indigo-400 transition-colors">
@@ -137,7 +139,7 @@ export const DocsPage = () => {
             },
             {
               step: '3. Транскрибация',
-              desc: 'Воркер выполняет распознавание речи моделью GigaAM. В процессе передаёт прогресс (task_progress). Аренда задачи — до 10 минут; если воркер не отвечает — задача возвращается в очередь.',
+              desc: 'Воркер выполняет распознавание речи моделью GigaAM v4. В процессе передаёт прогресс (task_progress). Аренда задачи — до 10 минут; если воркер не отвечает — задача возвращается в очередь.',
             },
             {
               step: '4. Результат',
@@ -253,16 +255,19 @@ export const DocsPage = () => {
             <ParamRow name="file" type="binary">Аудиофайл (если не указан audioUrl)</ParamRow>
             <ParamRow name="audioUrl" type="string">Прямая HTTP(S) ссылка на аудио (если не загружается file)</ParamRow>
             <ParamRow name="model" type="string">
-              Модель GigaAM: <code className="text-xs text-gray-500">v2_ctc</code>, <code className="text-xs text-gray-500">v2_rnnt</code>,{' '}
-              <code className="text-xs text-gray-500">v3_ctc</code>, <code className="text-xs text-gray-500">v3_rnnt</code>,{' '}
-              <code className="text-xs text-gray-500">v3_e2e_ctc</code>, <code className="text-xs text-gray-500">v3_e2e_rnnt</code>.
-              По умолчанию — <code className="text-xs text-gray-500">v3_rnnt</code>
+              Модель GigaAM v4: <code className="text-xs text-gray-500">v4_rnnt</code> (по умолчанию),{' '}
+              <code className="text-xs text-gray-500">v4_ctc</code>,{' '}
+              <code className="text-xs text-gray-500">multilingual_v2_rnnt</code>.
+              Для обратной совместимости API также принимает legacy-имена{' '}
+              <code className="text-xs text-gray-500">v3_*</code> /{' '}
+              <code className="text-xs text-gray-500">v2_*</code>
             </ParamRow>
             <ParamRow name="punctuationMode" type="string">
               Режим пунктуации: <code className="text-xs text-gray-500">none</code>,{' '}
               <code className="text-xs text-gray-500">basic</code> (по умолчанию),{' '}
               <code className="text-xs text-gray-500">pro</code>.
-              Не применяется для E2E-моделей
+              В GigaAM v4 пунктуация, регистр и числа встроены в e2e-голову; передайте{' '}
+              <code className="text-xs text-gray-500">none</code> для получения сырого текста (<code className="text-xs text-gray-500">raw</code>)
             </ParamRow>
             <ParamRow name="diarizationEnabled" type="boolean">Включить диаризацию (разделение по спикерам). По умолчанию <code className="text-xs text-gray-500">false</code></ParamRow>
             <ParamRow name="speakerMode" type="string">
@@ -279,8 +284,7 @@ export const DocsPage = () => {
           <CodeBlock title="Запрос" lang="curl">{`curl -X POST ${BASE}/api/v1/transcription/submit \\
   -H "Authorization: Bearer <token>" \\
   -F "file=@/path/to/audio.mp3" \\
-  -F "model=v3_rnnt" \\
-  -F "punctuationMode=pro" \\
+  -F "model=v4_rnnt" \\
   -F "diarizationEnabled=true" \\
   -F "speakerMode=auto" \\
   -F "maxSpeakers=5"`}</CodeBlock>
@@ -289,8 +293,7 @@ export const DocsPage = () => {
           <CodeBlock title="Запрос" lang="curl">{`curl -X POST ${BASE}/api/v1/transcription/submit \\
   -H "Authorization: Bearer <token>" \\
   -F "audioUrl=https://example.com/audio.mp3" \\
-  -F "model=v3_rnnt" \\
-  -F "punctuationMode=basic"`}</CodeBlock>
+  -F "model=v4_rnnt"`}</CodeBlock>
         </div>
 
         <CodeBlock title="Ответ · 201" lang="json">{`{
@@ -343,8 +346,7 @@ export const DocsPage = () => {
   "durationSeconds": 120.0,
   "fileSize": 1548000,
   "taskParams": {
-    "model": "v3_rnnt",
-    "punctuationMode": "pro",
+    "model": "v4_rnnt",
     "diarizationEnabled": true,
     "speakerMode": "auto",
     "maxSpeakers": 5
@@ -488,8 +490,7 @@ export const DocsPage = () => {
             <CodeBlock title="Запрос" lang="curl">{`curl -X POST ${BASE}/api/v1/transcription/transcribe/file \\
   -H "Authorization: Bearer <token>" \\
   -F "file=@/path/to/audio.mp3" \\
-  -F "model=v3_rnnt" \\
-  -F "punctuation_mode=pro" \\
+  -F "model=v4_rnnt" \\
   -F "diarization_enabled=true" \\
   -F "speaker_mode=auto" \\
   -F "max_speakers=5"`}</CodeBlock>
@@ -508,8 +509,7 @@ export const DocsPage = () => {
   -H "Content-Type: application/json" \\
   -d '{
     "audio_url": "https://example.com/audio.mp3",
-    "model": "v3_rnnt",
-    "punctuation_mode": "pro",
+    "model": "v4_rnnt",
     "diarization_enabled": true,
     "speaker_mode": "auto",
     "max_speakers": 5
@@ -538,12 +538,9 @@ export const DocsPage = () => {
           </thead>
           <tbody className="text-gray-400">
             {[
-              ['v2_ctc', 'GigaAM v2, CTC-декодер', 'Настраивается (none / basic / pro)'],
-              ['v2_rnnt', 'GigaAM v2, RNN-Transducer', 'Настраивается'],
-              ['v3_ctc', 'GigaAM v3, CTC-декодер', 'Настраивается'],
-              ['v3_rnnt', 'GigaAM v3, RNN-Transducer', 'Настраивается'],
-              ['v3_e2e_ctc', 'GigaAM v3, E2E CTC (пунктуация встроена)', 'Встроена в модель'],
-              ['v3_e2e_rnnt', 'GigaAM v3, E2E RNN-T (пунктуация встроена)', 'Встроена в модель'],
+              ['v4_rnnt', 'GigaAM v4 RNN-Transducer (RU/EN, по умолчанию)', 'Встроена (e2e); none → raw'],
+              ['v4_ctc', 'GigaAM v4 CTC-декодер (RU/EN, быстрая)', 'Встроена (e2e); none → raw'],
+              ['multilingual_v2_rnnt', 'GigaAM Multilingual v2 RNN-T (21 язык)', 'Встроена (e2e); none → raw'],
             ].map(([model, desc, punct]) => (
               <tr key={model} className="border-b border-gray-800/60">
                 <td className="py-2 pr-4"><code className="text-indigo-400">{model}</code></td>
@@ -554,6 +551,14 @@ export const DocsPage = () => {
           </tbody>
         </table>
       </div>
+
+      <p className="text-xs text-gray-500">
+        Обратная совместимость: устаревшие имена моделей{' '}
+        <code className="text-gray-400">v3_rnnt</code>, <code className="text-gray-400">v3_ctc</code>,{' '}
+        <code className="text-gray-400">v3_e2e_rnnt</code>, <code className="text-gray-400">v3_e2e_ctc</code>,{' '}
+        <code className="text-gray-400">v2_rnnt</code>, <code className="text-gray-400">v2_ctc</code>{' '}
+        сохранены на уровне API.
+      </p>
 
       <div className="pb-12" />
     </div>

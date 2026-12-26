@@ -3,6 +3,7 @@ import { NestFactory } from '@nestjs/core';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import helmet from 'helmet';
 import { AppModule } from './app.module';
+import { buildCorsOriginValidator } from './core/config/cors.config';
 
 async function bootstrap() {
   const logger = new Logger('Bootstrap');
@@ -18,18 +19,9 @@ async function bootstrap() {
     }),
   );
 
-  // CORS: для локальной разработки разрешаем любой origin с localhost/127.0.0.1
+  // CORS: список разрешённых origin из CORS_ORIGINS (+ localhost/127.0.0.1 в dev)
   app.enableCors({
-    origin: (origin, callback) => {
-      if (
-        !origin ||
-        /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)
-      ) {
-        callback(null, true);
-      } else {
-        callback(null, false);
-      }
-    },
+    origin: buildCorsOriginValidator(),
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'Accept'],

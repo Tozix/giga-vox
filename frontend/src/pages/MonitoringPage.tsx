@@ -134,21 +134,27 @@ export const MonitoringPage = () => {
   }, [])
 
   useEffect(() => {
-    fetchData()
+    let cancelled = false
     let timeoutId: ReturnType<typeof setTimeout>
 
     const scheduleNext = () => {
+      if (cancelled) return
       const delay = consecutiveErrors.current > 0
         ? Math.min(POLL_INTERVAL_MS * Math.pow(2, consecutiveErrors.current - 1), MAX_BACKOFF_MS)
         : POLL_INTERVAL_MS
       timeoutId = setTimeout(async () => {
+        if (cancelled) return
         await fetchData()
         scheduleNext()
       }, delay)
     }
 
+    fetchData()
     scheduleNext()
-    return () => clearTimeout(timeoutId)
+    return () => {
+      cancelled = true
+      clearTimeout(timeoutId)
+    }
   }, [fetchData])
 
   useEffect(() => {
@@ -181,7 +187,7 @@ export const MonitoringPage = () => {
     }
 
     if (filters.statuses.length > 0) {
-      // Server-side filtering already applied, skip client-side
+      result = result.filter((t) => filters.statuses.includes(t.status))
     }
 
     if (filters.workerId) {
@@ -287,7 +293,7 @@ export const MonitoringPage = () => {
           >
             🔍 Фильтры {hasActiveFilters && <span className="ml-1 text-indigo-400">•</span>}
           </button>
-          <button type="button" onClick={fetchData} disabled={loading} className="rounded-lg border border-gray-600 bg-gray-800 px-3 py-2 text-gray-300 hover:bg-gray-700 disabled:opacity-50 transition-colors">
+          <button type="button" onClick={fetchData} disabled={loading} aria-label="Обновить" title="Обновить" className="rounded-lg border border-gray-600 bg-gray-800 px-3 py-2 text-gray-300 hover:bg-gray-700 disabled:opacity-50 transition-colors">
             ↻
           </button>
         </div>

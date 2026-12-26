@@ -1,22 +1,28 @@
-import { apiService } from "@/services/api";
+import { apiService } from '@/services/api'
 import type {
   AsrModel,
   DiarizationSegment,
   PunctuationMode,
   TaskResponse,
-} from "@/types/api";
-import { isE2EModel } from "@/types/api";
-import { FormEvent, useEffect, useRef, useState } from "react";
-import { Link } from "react-router-dom";
+} from '@/types/api'
+import { DEFAULT_ASR_MODEL, isE2EModel } from '@/types/api'
+import { type FormEvent, useEffect, useRef, useState } from 'react'
+import { Link } from 'react-router-dom'
 
 const ASR_MODEL_OPTIONS: { value: AsrModel; label: string }[] = [
-  { value: "v2_ctc", label: "V2 CTC" },
-  { value: "v2_rnnt", label: "V2 RNN-T" },
-  { value: "v3_ctc", label: "V3 CTC" },
-  { value: "v3_rnnt", label: "V3 RNN-T" },
-  { value: "v3_e2e_ctc", label: "V3 E2E CTC (пунктуация встроена)" },
-  { value: "v3_e2e_rnnt", label: "V3 E2E RNN-T (пунктуация встроена)" },
-];
+  {
+    value: 'v4_rnnt',
+    label: 'GigaAM v4 RNN-T (RU/EN, встроенная пунктуация, рекомендуется)',
+  },
+  {
+    value: 'v4_ctc',
+    label: 'GigaAM v4 CTC (RU/EN, быстрая, встроенная пунктуация)',
+  },
+  {
+    value: 'multilingual_v2_rnnt',
+    label: 'GigaAM Multilingual v2 RNN-T (21 язык, встроенная пунктуация)',
+  },
+]
 
 const PUNCTUATION_OPTIONS: {
   value: PunctuationMode;
@@ -98,10 +104,8 @@ const DiarizationResult = ({
   onCopy,
 }: DiarizationResultProps) => {
   const [view, setView] = useState<"segments" | "text">("segments");
-  const speakerIndexMap = new Map<string, number>();
-  // Pre-populate map in order of appearance for consistent colours
-  segments.forEach((s) => getSpeakerColor(s.speaker, speakerIndexMap));
   const indexMap = new Map<string, number>();
+  // Pre-populate map in order of appearance for consistent colours
   segments.forEach((s) => {
     if (!indexMap.has(s.speaker)) indexMap.set(s.speaker, indexMap.size);
   });
@@ -113,12 +117,14 @@ const DiarizationResult = ({
           <p className="text-sm font-medium text-gray-400">Диаризация</p>
           <div className="flex rounded-lg overflow-hidden border border-gray-700 text-xs">
             <button
+              type="button"
               onClick={() => setView("segments")}
               className={`px-3 py-1.5 transition-colors ${view === "segments" ? "bg-gray-700 text-gray-200" : "text-gray-500 hover:text-gray-300"}`}
             >
               Сегменты
             </button>
             <button
+              type="button"
               onClick={() => setView("text")}
               className={`px-3 py-1.5 transition-colors ${view === "text" ? "bg-gray-700 text-gray-200" : "text-gray-500 hover:text-gray-300"}`}
             >
@@ -127,6 +133,7 @@ const DiarizationResult = ({
           </div>
         </div>
         <button
+          type="button"
           onClick={onCopy}
           className={`text-xs rounded-md px-2.5 py-1 transition-colors ${
             copiedText
@@ -181,8 +188,8 @@ export const TranscriptionPage = () => {
   const [files, setFiles] = useState<File[]>([]);
   const [url, setUrl] = useState("");
   const [mode, setMode] = useState<"file" | "url">("file");
-  const [model, setModel] = useState<AsrModel | "">("");
-  const [punctuation, setPunctuation] = useState<PunctuationMode>("basic");
+  const [model, setModel] = useState<AsrModel>(DEFAULT_ASR_MODEL)
+  const [punctuation, setPunctuation] = useState<PunctuationMode>('basic')
 
   // Diarization
   const [diarizationEnabled, setDiarizationEnabled] = useState(false);
@@ -205,12 +212,17 @@ export const TranscriptionPage = () => {
 
   useEffect(() => {
     return () => {
-      Object.values(pollingRefs.current).forEach(window.clearInterval);
-      audioUrls.forEach((url) => {
-        if (url.startsWith("blob:")) URL.revokeObjectURL(url);
-      });
-    };
-  }, [audioUrls]);
+      Object.values(pollingRefs.current).forEach(window.clearInterval)
+    }
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      audioUrls.forEach((u) => {
+        if (u.startsWith('blob:')) URL.revokeObjectURL(u)
+      })
+    }
+  }, [audioUrls])
 
   const startPolling = (taskId: string) => {
     const interval = window.setInterval(async () => {
@@ -264,9 +276,11 @@ export const TranscriptionPage = () => {
 
     try {
       const taskParams = {
-        model: model || undefined,
-        punctuationMode: isE2EModel(model as AsrModel)
-          ? undefined
+        model,
+        punctuationMode: isE2EModel(model)
+          ? punctuation === 'none'
+            ? ('none' as PunctuationMode)
+            : undefined
           : punctuation,
         diarizationEnabled,
         speakerMode: diarizationEnabled ? speakerMode : undefined,
@@ -444,7 +458,7 @@ export const TranscriptionPage = () => {
                       </div>
                       <div className="h-1.5 w-full rounded-full bg-gray-900">
                         <div
-                          className="h-1.5 rounded-full bg-indigo-500 transition-all duration-500"
+                          className="h-1.5 rounded-full bg-indigo-500 transition-[width] duration-500"
                           style={{ width: `${task.progressPct}%` }}
                         />
                       </div>
@@ -464,7 +478,11 @@ export const TranscriptionPage = () => {
 
       {/* Error */}
       {error && showForm && (
-        <div className="rounded-lg bg-red-500/10 border border-red-500/20 px-4 py-3">
+        <div
+          role="alert"
+          aria-live="polite"
+          className="rounded-lg bg-red-500/10 border border-red-500/20 px-4 py-3"
+        >
           <p className="text-sm text-red-400">{error}</p>
         </div>
       )}
@@ -495,17 +513,18 @@ export const TranscriptionPage = () => {
 
           {/* Model */}
           <div>
-            <label className="block text-sm font-medium text-gray-400 mb-1.5">
+            <label
+              htmlFor="asr-model-select"
+              className="block text-sm font-medium text-gray-400 mb-1.5"
+            >
               Модель ASR
             </label>
             <select
+              id="asr-model-select"
               value={model}
-              onChange={(e) =>
-                setModel((e.target.value || "") as AsrModel | "")
-              }
+              onChange={(e) => setModel(e.target.value as AsrModel)}
               className="w-full rounded-lg border border-gray-700 bg-gray-800 px-3.5 py-2.5 text-sm text-gray-200 focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 outline-none transition-colors"
             >
-              <option value="">По умолчанию (из конфига сервера)</option>
               {ASR_MODEL_OPTIONS.map((o) => (
                 <option key={o.value} value={o.value}>
                   {o.label}
@@ -515,12 +534,58 @@ export const TranscriptionPage = () => {
           </div>
 
           {/* Punctuation */}
-          {!isE2EModel((model || undefined) as AsrModel | undefined) && (
+          {isE2EModel(model) ? (
+            <div className="rounded-lg border border-indigo-500/20 bg-indigo-500/5 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-sm font-medium text-gray-300">
+                  Пунктуация и нормализация
+                </span>
+                <span className="inline-flex items-center rounded-full border border-indigo-500/30 bg-indigo-500/15 px-2.5 py-0.5 text-xs font-medium text-indigo-300">
+                  Встроена в GigaAM v4
+                </span>
+              </div>
+              <p className="text-xs text-gray-400 leading-relaxed">
+                Пунктуация, регистр и числа встроены в e2e-голову GigaAM v4. При
+                необходимости можно получить сырой текст (raw) без знаков
+                препинания.
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPunctuation('basic')}
+                  className={`rounded-lg border px-3 py-2.5 text-left transition-colors ${
+                    punctuation !== 'none'
+                      ? 'border-indigo-500 bg-indigo-500/10 text-indigo-300'
+                      : 'border-gray-700 bg-gray-800/80 text-gray-400 hover:border-gray-600'
+                  }`}
+                >
+                  <p className="text-sm font-medium">Встроенная (e2e)</p>
+                  <p className="text-xs mt-0.5 text-gray-500">
+                    Пунктуация, регистр и числа (рекомендуется)
+                  </p>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPunctuation('none')}
+                  className={`rounded-lg border px-3 py-2.5 text-left transition-colors ${
+                    punctuation === 'none'
+                      ? 'border-indigo-500 bg-indigo-500/10 text-indigo-300'
+                      : 'border-gray-700 bg-gray-800/80 text-gray-400 hover:border-gray-600'
+                  }`}
+                >
+                  <p className="text-sm font-medium">Без пунктуации (raw)</p>
+                  <p className="text-xs mt-0.5 text-gray-500">
+                    Сырой текст из raw-головы модели
+                  </p>
+                </button>
+              </div>
+            </div>
+          ) : (
             <div>
               <label className="block text-sm font-medium text-gray-400 mb-2">
                 Пунктуация
               </label>
-              <div className="grid grid-cols-3 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                 {PUNCTUATION_OPTIONS.map((o) => (
                   <button
                     key={o.value}
@@ -528,8 +593,8 @@ export const TranscriptionPage = () => {
                     onClick={() => setPunctuation(o.value)}
                     className={`rounded-lg border px-3 py-2.5 text-left transition-colors ${
                       punctuation === o.value
-                        ? "border-indigo-500 bg-indigo-500/10 text-indigo-400"
-                        : "border-gray-700 bg-gray-800 text-gray-400 hover:border-gray-600"
+                        ? 'border-indigo-500 bg-indigo-500/10 text-indigo-400'
+                        : 'border-gray-700 bg-gray-800 text-gray-400 hover:border-gray-600'
                     }`}
                   >
                     <p className="text-sm font-medium">{o.label}</p>
@@ -933,6 +998,7 @@ export const TranscriptionPage = () => {
                     <div className="flex items-center justify-between mb-2">
                       <p className="text-sm font-medium text-gray-400">Текст</p>
                       <button
+                        type="button"
                         onClick={() => handleCopyText(task, task.taskId)}
                         className={`text-xs rounded-md px-2.5 py-1 transition-colors ${
                           isTaskCopied
@@ -955,6 +1021,7 @@ export const TranscriptionPage = () => {
           })}
 
           <button
+            type="button"
             onClick={resetForm}
             className="w-full mt-4 rounded-lg bg-gray-800 border border-gray-700 px-4 py-3 text-sm font-medium text-gray-300 hover:text-white transition-colors shadow-lg"
           >

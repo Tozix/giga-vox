@@ -18,3 +18,4 @@ services:
     volumes:
       - ./worker/models:/app/models
       - ./worker/models/hf:/root/.cache/huggingface
+      - ./worker/voiceprints:/app/voiceprints

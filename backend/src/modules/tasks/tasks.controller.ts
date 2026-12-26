@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   ClassSerializerInterceptor,
   Controller,
@@ -22,17 +23,20 @@ import {
   ApiResponse,
   ApiTags,
 } from '@nestjs/swagger';
-import { randomUUID } from 'crypto';
-import { diskStorage } from 'multer';
-import { extname } from 'path';
 import { FiltersDto } from '../../common/models/filters.dto';
 import type { AuthenticatedRequest } from '../auth/models/authenticated-request.interface';
+import { DEFAULT_ASR_MODEL } from './models/asr-models';
 import { CreateTaskDto } from './models/create-task.dto';
+import {
+  DirectTranscribeFileDto,
+  DirectTranscribeUrlDto,
+} from './models/direct-transcribe.dto';
+import { MonitoringSummaryDto } from './models/monitoring-summary.dto';
 import { TaskResponseDto } from './models/task-response.dto';
 import { TaskStatsResponseDto } from './models/task-stats-response.dto';
 import { TasksPaginateDto } from './models/tasks-paginate.dto';
-import { MonitoringSummaryDto } from './models/monitoring-summary.dto';
 import { TasksService } from './services/tasks.service';
+import { createAudioUploadOptions } from './utils/audio-upload';
 
 /**
  * Контроллер для управления задачами транскрибации
@@ -54,7 +58,7 @@ export class TasksController {
    * POST /api/v1/transcription/submit
    * {
    *   "audioUrl": "https://example.com/audio.mp3",
-   *   "model": "v2_rnnt"
+   *   "model": "v4_rnnt"
    * }
    */
   @Post('submit')
@@ -66,10 +70,10 @@ export class TasksController {
       'Задача ставится в очередь (статус PENDING) со всеми настройками (пунктуация, диаризация спикеров и т.д). ' +
       'Далее свободный воркер подхватывает задачу и возвращает результаты. Требуется JWT авторизация.\n\n' +
       '**Параметры (в формате camelCase):**\n' +
-      '- `file` (binary, опционально, если задан audioUrl): Локальный файл для загрузки.\n' +
+      '- `file` (binary, опционально, если задан audioUrl): Локальный аудиофайл для загрузки.\n' +
       '- `audioUrl` (string, опционально, если передан file): Прямая HTTP(S) ссылка на файл.\n' +
-      '- `model` (string, необязательно): Модель GigaAM (`v2_ctc`, `v2_rnnt`, `v3_ctc`, `v3_rnnt`, `v3_e2e_ctc`, `v3_e2e_rnnt`).\n' +
-      '- `punctuationMode` (string, необязательно): Режим пунктуации (`basic`, `pro`).\n' +
+      '- `model` (string, необязательно): Модель GigaAM v4 (`v4_rnnt` по умолчанию, `v4_ctc`, `multilingual_v2_rnnt`). Также поддерживаются legacy-модели (`v3_e2e_rnnt`, `v3_e2e_ctc`, `v3_rnnt`, `v3_ctc`, `v2_rnnt`, `v2_ctc`).\n' +
+      '- `punctuationMode` (string, необязательно): Режим пунктуации (`basic`, `pro`, `none`).\n' +
       '- `diarizationEnabled` (boolean, необязательно): Определять ли спикеров (`true`, `false`).\n' +
       '- `speakerMode` (string, необязательно): Настройка алгоритма спикеров (`fixed_2` или `auto`).\n' +
       '- `numSpeakers` (number, необязательно), `maxSpeakers` (number, необязательно).',
@@ -83,7 +87,7 @@ export class TasksController {
         summary: 'Пример расшифровки по ссылке (URL)',
         value: {
           audioUrl: 'https://example.com/audio.mp3',
-          model: 'v3_rnnt',
+          model: DEFAULT_ASR_MODEL,
           punctuationMode: 'pro',
           diarizationEnabled: true,
         },
@@ -93,7 +97,7 @@ export class TasksController {
         description:
           'При использовании этого варианта поле file отправляется как binary.',
         value: {
-          model: 'v2_rnnt',
+          model: 'v4_ctc',
           punctuationMode: 'basic',
         },
       },
@@ -109,18 +113,7 @@ export class TasksController {
     description: 'Неавторизованный запрос (отсутствует JWT)',
   })
   @ApiResponse({ status: 400, description: 'Неверные параметры запроса' })
-  @UseInterceptors(
-    FileInterceptor('file', {
-      limits: { fileSize: 100 * 1024 * 1024 }, // 100 МБ
-      storage: diskStorage({
-        destination: './uploads',
-        filename: (req, file, cb) => {
-          const randomName = randomUUID();
-          cb(null, `${randomName}${extname(file.originalname)}`);
-        },
-      }),
-    }),
-  )
+  @UseInterceptors(FileInterceptor('file', createAudioUploadOptions()))
   async submitTask(
     @UploadedFile() file: Express.Multer.File,
     @Body() dto: CreateTaskDto,
@@ -142,8 +135,8 @@ export class TasksController {
       'Принимает файл через form-data и параметры в snake_case формате. Возвращает созданную задачу (ID и статус PENDING).\n\n' +
       '**Параметры тела запроса (form-data):**\n' +
       '- `file` (binary, **обязательный**): Сам аудиофайл для расшифровки. Отправляется через multipart/form-data.\n' +
-      '- `model` (string, *необязательный*): Название модели GigaAM для распознавания речи (например, `v2_rnnt`, `v3_ctc` и т.д.).\n' +
-      '- `punctuation_mode` (string, *необязательный*): Включение восстановления пунктуации. Возможные значения: `basic` (по умолчанию), `pro`.\n' +
+      '- `model` (string, *необязательный*): Название модели GigaAM v4 (`v4_rnnt` по умолчанию, `v4_ctc`, `multilingual_v2_rnnt`; также поддерживаются legacy `v3_*`/`v2_*`).\n' +
+      '- `punctuation_mode` (string, *необязательный*): Включение восстановления пунктуации. Возможные значения: `basic` (по умолчанию), `pro`, `none`.\n' +
       '- `diarization_enabled` (boolean, *необязательный*): Флаг для разделения текста по разным говорящим спикерам. Варианты: `true` или `false`.\n' +
       '- `speaker_mode` (string, *необязательный*): Стратегия определения количества спикеров, если диаризация включена. Возможные значения: `fixed_2` (по умолчанию) или `auto`.\n' +
       '- `num_speakers` (number, *необязательный*): Точное ожидаемое число спикеров. Целое число (например, 2 или 3).\n' +
@@ -152,81 +145,34 @@ export class TasksController {
   @ApiConsumes('multipart/form-data')
   @ApiBody({
     description: 'Аудиофайл и параметры транскрибации (snake_case)',
-    schema: {
-      type: 'object',
-      properties: {
-        file: {
-          type: 'string',
-          format: 'binary',
-          description: 'Аудиофайл для транскрибации',
-        },
-        model: {
-          type: 'string',
-          example: 'v2_rnnt',
-          description: 'Модель для транскрибации',
-        },
-        punctuation_mode: {
-          type: 'string',
-          example: 'basic',
-          description: 'Режим пунктуации',
-        },
-        diarization_enabled: {
-          type: 'boolean',
-          example: true,
-          description: 'Включить диаризацию',
-        },
-        speaker_mode: {
-          type: 'string',
-          example: 'fixed_2',
-          description: 'Режим определения спикеров',
-        },
-        num_speakers: {
-          type: 'number',
-          example: 2,
-          description: 'Точное количество спикеров (если известно)',
-        },
-        max_speakers: {
-          type: 'number',
-          example: 5,
-          description: 'Максимальное количество спикеров (если известно)',
-        },
-      },
-    },
+    type: DirectTranscribeFileDto,
   })
   @ApiResponse({
     status: 201,
     description: 'Задача успешно создана и поставлена в очередь',
     type: TaskResponseDto,
   })
-  @UseInterceptors(
-    FileInterceptor('file', {
-      limits: { fileSize: 100 * 1024 * 1024 }, // 100 МБ
-      storage: diskStorage({
-        destination: './uploads',
-        filename: (req, file, cb) => {
-          const randomName = randomUUID();
-          cb(null, `${randomName}${extname(file.originalname)}`);
-        },
-      }),
-    }),
-  )
+  @ApiResponse({ status: 400, description: 'Неверные параметры или файл' })
+  @UseInterceptors(FileInterceptor('file', createAudioUploadOptions()))
   async transcribeFileDirect(
     @UploadedFile() file: Express.Multer.File,
-    @Body() dto: any, // Получаем параметры из Form
+    @Body() dto: DirectTranscribeFileDto,
     @Request() req: AuthenticatedRequest,
   ): Promise<TaskResponseDto> {
+    if (!file) {
+      throw new BadRequestException('Аудиофайл обязателен');
+    }
+
     const tokenId = req.user.tokenId;
-    // Мапим snake_case в camelCase если нужно, или передаем как есть если TasksService поймет
     const taskDto: CreateTaskDto = {
       model: dto.model,
       punctuationMode: dto.punctuation_mode || 'basic',
-      diarizationEnabled:
-        dto.diarization_enabled === 'true' || dto.diarization_enabled === true,
+      diarizationEnabled: dto.diarization_enabled ?? false,
       speakerMode: dto.speaker_mode || 'fixed_2',
-      numSpeakers: dto.num_speakers ? Number(dto.num_speakers) : undefined,
-      maxSpeakers: dto.max_speakers ? Number(dto.max_speakers) : undefined,
+      numSpeakers: dto.num_speakers,
+      maxSpeakers: dto.max_speakers,
     };
-    const task = await this.tasksService.create(taskDto, tokenId, file?.path);
+    const task = await this.tasksService.create(taskDto, tokenId, file.path);
     return Object.assign(new TaskResponseDto(), task);
   }
 
@@ -241,8 +187,8 @@ export class TasksController {
       'Ожидает JSON объект с параметрами в формате snake_case. Возвращает ID и статус созданной задачи (объект TaskResponseDto).\n\n' +
       '**Параметры тела запроса (JSON):**\n' +
       '- `audio_url` (string, **обязательный**): Прямая открытая HTTP/HTTPS ссылка на аудиофайл для расшифровки.\n' +
-      '- `model` (string, *необязательный*): Модель нейросети для расшифровки (пример: `v2_rnnt`, `v3_rnnt`).\n' +
-      '- `punctuation_mode` (string, *необязательный*): Режим расстановки знаков препинания в итоговом тексте. Значения: `basic` (по умолчанию) или `pro`.\n' +
+      '- `model` (string, *необязательный*): Модель GigaAM v4 (`v4_rnnt` по умолчанию, `v4_ctc`, `multilingual_v2_rnnt`; также поддерживаются legacy `v3_*`/`v2_*`).\n' +
+      '- `punctuation_mode` (string, *необязательный*): Режим расстановки знаков препинания в итоговом тексте. Значения: `basic` (по умолчанию), `pro`, `none`.\n' +
       '- `diarization_enabled` (boolean, *необязательный*): Активация функции разделения речи по голосам спикеров. Значения: `true` или `false`.\n' +
       '- `speaker_mode` (string, *необязательный*): Настройка алгоритма спикеров (например, режим `fixed_2` или `auto`).\n' +
       '- `num_speakers` (number, *необязательный*): Точное количество говорящих в аудио (явно передается целочисленным значением, например 2).\n' +
@@ -250,54 +196,16 @@ export class TasksController {
   })
   @ApiBody({
     description: 'URL аудиофайла и параметры (snake_case)',
-    schema: {
-      type: 'object',
-      properties: {
-        audio_url: {
-          type: 'string',
-          example: 'https://example.com/audio.mp3',
-          description: 'Путь или URL до аудиофайла',
-        },
-        model: {
-          type: 'string',
-          example: 'v3_rnnt',
-          description: 'Модель для транскрибации',
-        },
-        punctuation_mode: {
-          type: 'string',
-          example: 'basic',
-          description: 'Режим пунктуации',
-        },
-        diarization_enabled: {
-          type: 'boolean',
-          example: true,
-          description: 'Включить диаризацию',
-        },
-        speaker_mode: {
-          type: 'string',
-          example: 'fixed_2',
-          description: 'Режим определения спикеров',
-        },
-        num_speakers: {
-          type: 'number',
-          example: 2,
-          description: 'Точное количество спикеров (если известно)',
-        },
-        max_speakers: {
-          type: 'number',
-          example: 5,
-          description: 'Максимальное количество спикеров (если известно)',
-        },
-      },
-    },
+    type: DirectTranscribeUrlDto,
   })
   @ApiResponse({
     status: 201,
     description: 'Задача успешно создана и поставлена в очередь',
     type: TaskResponseDto,
   })
+  @ApiResponse({ status: 400, description: 'Неверные параметры запроса' })
   async transcribeUrlDirect(
-    @Body() dto: any,
+    @Body() dto: DirectTranscribeUrlDto,
     @Request() req: AuthenticatedRequest,
   ): Promise<TaskResponseDto> {
     const tokenId = req.user.tokenId;
@@ -305,11 +213,10 @@ export class TasksController {
       audioUrl: dto.audio_url,
       model: dto.model,
       punctuationMode: dto.punctuation_mode || 'basic',
-      diarizationEnabled:
-        dto.diarization_enabled === 'true' || dto.diarization_enabled === true,
+      diarizationEnabled: dto.diarization_enabled ?? false,
       speakerMode: dto.speaker_mode || 'fixed_2',
-      numSpeakers: dto.num_speakers ? parseInt(dto.num_speakers) : undefined,
-      maxSpeakers: dto.max_speakers ? parseInt(dto.max_speakers) : undefined,
+      numSpeakers: dto.num_speakers,
+      maxSpeakers: dto.max_speakers,
     };
     const task = await this.tasksService.create(taskDto, tokenId);
     return Object.assign(new TaskResponseDto(), task);

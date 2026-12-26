@@ -1,11 +1,14 @@
 import asyncio
+import ipaddress
 import os
 import re
+import socket
 import tempfile
 import time
 import warnings
 from contextlib import contextmanager
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+from urllib.parse import urljoin, urlparse
 from logger import NestLogger
 import aiohttp
 import gigaam
@@ -16,13 +19,139 @@ from services.punctuation_restorer import PunctuationRestorer
 from services.asr_lexicon_normalizer import AsrLexiconNormalizer
 from services.vad_service import VadService
 
+_ALWAYS_BLOCKED_METADATA_HOSTS = frozenset(
+    {
+        "metadata.google.internal",
+        "metadata.goog",
+        "instance-data",
+        "instance-data.ec2.internal",
+    }
+)
+
+
+def _unwrap_ip(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        return ip_obj.ipv4_mapped
+    return ip_obj
+
+
+def _is_always_blocked_ip(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> bool:
+    """Link-local / cloud metadata (169.254.0.0/16, fe80::/10), unspecified (0.0.0.0, ::), multicast."""
+    ip = _unwrap_ip(ip_obj)
+    return bool(ip.is_link_local or ip.is_unspecified or ip.is_multicast)
+
+
+def _is_private_or_loopback_ip(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> bool:
+    ip = _unwrap_ip(ip_obj)
+    return bool(ip.is_private or ip.is_loopback or ip.is_reserved)
+
+
+def _parse_allowed_hosts(raw_allowed: Any) -> set[str]:
+    allowed: set[str] = set()
+    if isinstance(raw_allowed, str):
+        for item in raw_allowed.split(","):
+            host = item.strip().lower().rstrip(".")
+            if host:
+                allowed.add(host)
+    elif isinstance(raw_allowed, (list, tuple, set, frozenset)):
+        for item in raw_allowed:
+            host = str(item).strip().lower().rstrip(".")
+            if host:
+                allowed.add(host)
+    return allowed
+
+
+def validate_audio_url(url: str, config: Any = None) -> str:
+    """Валидация URL аудио перед загрузкой (защита от SSRF и небезопасных схем)."""
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("URL аудио должен быть непустой строкой")
+
+    parsed = urlparse(url.strip())
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(
+            f"Недопустимая схема URL аудио: {parsed.scheme!r} (разрешены только http/https)"
+        )
+
+    hostname = (parsed.hostname or "").strip().lower()
+    if not hostname:
+        raise ValueError("URL аудио не содержит хост")
+
+    host_norm = hostname.rstrip(".")
+    if host_norm in _ALWAYS_BLOCKED_METADATA_HOSTS:
+        raise ValueError(f"Запрещённый metadata-хост в URL аудио: {hostname}")
+
+    master_ws_url = (
+        getattr(config, "MASTER_WS_URL", "")
+        if config is not None
+        else os.getenv("MASTER_WS_URL", "")
+    )
+    master_host = ""
+    if master_ws_url:
+        master_host = (urlparse(str(master_ws_url)).hostname or "").strip().lower().rstrip(".")
+    is_master_host = bool(master_host and host_norm == master_host)
+
+    raw_allowed = (
+        getattr(config, "AUDIO_URL_ALLOWED_HOSTS", "")
+        if config is not None
+        else os.getenv("AUDIO_URL_ALLOWED_HOSTS", "")
+    )
+    allowed_hosts = _parse_allowed_hosts(raw_allowed)
+    if allowed_hosts and host_norm not in allowed_hosts and not is_master_host:
+        raise ValueError(
+            f"Хост аудио URL '{hostname}' не входит в AUDIO_URL_ALLOWED_HOSTS"
+        )
+
+    allow_private = (
+        bool(getattr(config, "AUDIO_URL_ALLOW_PRIVATE", True))
+        if config is not None
+        else True
+    )
+
+    resolved_ips: List[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    try:
+        resolved_ips.append(ipaddress.ip_address(host_norm))
+    except ValueError:
+        try:
+            addr_infos = socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
+            for info in addr_infos:
+                sockaddr = info[4]
+                if sockaddr and sockaddr[0]:
+                    ip_str = sockaddr[0].split("%", 1)[0]
+                    try:
+                        resolved_ips.append(ipaddress.ip_address(ip_str))
+                    except ValueError:
+                        continue
+        except socket.gaierror as exc:
+            if not allow_private and not is_master_host and host_norm not in allowed_hosts:
+                raise ValueError(
+                    f"Не удалось разрешить хост аудио URL: {hostname}"
+                ) from exc
+
+    for ip_obj in resolved_ips:
+        if _is_always_blocked_ip(ip_obj):
+            raise ValueError(
+                f"Запрещённый IP-адрес в URL аудио (link-local/metadata/unspecified): {ip_obj}"
+            )
+        if not allow_private and not is_master_host and _is_private_or_loopback_ip(ip_obj):
+            raise ValueError(
+                f"Приватный/loopback IP-адрес запрещён политикой AUDIO_URL_ALLOW_PRIVATE=false: {ip_obj}"
+            )
+
+    return url.strip()
+
 
 class AudioTranscriberGigaAM:
     def __init__(self, config, model_type: str):
         self._configure_warnings()
         self.config = config
         self.model_type = model_type
-        self.is_e2e = "e2e" in model_type
         self.logger = NestLogger(
             name="GigaAMTranscriber", level=config.LOG_LEVEL, context="AudioTranscriber"
         )
@@ -33,6 +162,12 @@ class AudioTranscriberGigaAM:
                 fp16_encoder=config.USE_FP16,
                 download_root=config.MODEL_PATH,
             )
+
+        dual_head_models = getattr(
+            config, "DUAL_HEAD_MODELS", ("v4_rnnt", "v4_ctc", "multilingual_v2_rnnt")
+        )
+        self.is_dual_head = hasattr(self.model, "heads") or model_type in dual_head_models
+        self.is_e2e = self.is_dual_head or ("e2e" in model_type)
 
         self.sample_rate = 16000
         self.vad_service = VadService(config=config, logger=self.logger)
@@ -93,12 +228,10 @@ class AudioTranscriberGigaAM:
             getattr(config, "ASR_SEGMENTATION_AUTO_TUNE", True)
         )
 
-        # Флаг для разделения сегментов
-        self.segment_delimiter = (
-            " " if getattr(config, "USE_SEGMENT_DELIMITERS", False) else " "
-        )
+        # Разделитель сегментов
+        self.segment_delimiter = " "
 
-        # Инициализация сервиса восстановления пунктуации (для e2e-моделей не нужен — пунктуация из коробки)
+        # Инициализация сервиса восстановления пунктуации (для e2e и dual-head v4 моделей не нужен)
         self.use_punctuation_restoration = (
             getattr(config, "USE_PUNCTUATION_RESTORATION", True) and not self.is_e2e
         )
@@ -132,18 +265,79 @@ class AudioTranscriberGigaAM:
             yield
 
     async def download_audio(self, url: str) -> str:
-        """Асинхронная загрузка аудиофайла потоковым способом."""
+        """Асинхронная загрузка аудиофайла потоковым способом с проверкой URL, таймаута и размера."""
+        validated_url = validate_audio_url(url, self.config)
+
+        max_mb = max(
+            1, int(getattr(self.config, "MAX_AUDIO_DOWNLOAD_MB", 200) or 200)
+        )
+        max_bytes = max_mb * 1024 * 1024
+        timeout_sec = max(
+            1, int(getattr(self.config, "AUDIO_DOWNLOAD_TIMEOUT_SEC", 120) or 120)
+        )
+        timeout = aiohttp.ClientTimeout(
+            total=timeout_sec, connect=min(15, timeout_sec)
+        )
+
         loop = asyncio.get_event_loop()
         with tempfile.NamedTemporaryFile(delete=False, suffix=".mp3") as tmp:
             tmp_path = tmp.name
 
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url) as response:
-                response.raise_for_status()
-                with open(tmp_path, "wb") as f:
-                    async for chunk in response.content.iter_chunked(65536):
-                        await loop.run_in_executor(None, f.write, chunk)
-        return tmp_path
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                current_url = validated_url
+                max_redirects = 5
+                for _ in range(max_redirects + 1):
+                    async with session.get(
+                        current_url, allow_redirects=False
+                    ) as response:
+                        if response.status in (301, 302, 303, 307, 308):
+                            location = response.headers.get("Location")
+                            if not location:
+                                raise ValueError(
+                                    f"Редирект {response.status} без заголовка Location"
+                                )
+                            current_url = validate_audio_url(
+                                urljoin(current_url, location), self.config
+                            )
+                            continue
+
+                        response.raise_for_status()
+
+                        content_length = response.headers.get("Content-Length")
+                        if content_length is not None:
+                            try:
+                                declared_size = int(content_length)
+                            except ValueError:
+                                declared_size = 0
+                            if declared_size > max_bytes:
+                                raise ValueError(
+                                    f"Размер аудиофайла ({declared_size} байт) превышает "
+                                    f"лимит MAX_AUDIO_DOWNLOAD_MB={max_mb} MB"
+                                )
+
+                        downloaded_bytes = 0
+                        with open(tmp_path, "wb") as f:
+                            async for chunk in response.content.iter_chunked(65536):
+                                downloaded_bytes += len(chunk)
+                                if downloaded_bytes > max_bytes:
+                                    raise ValueError(
+                                        f"Загруженный аудиофайл превысил лимит "
+                                        f"MAX_AUDIO_DOWNLOAD_MB={max_mb} MB"
+                                    )
+                                await loop.run_in_executor(None, f.write, chunk)
+                        return tmp_path
+
+                raise ValueError(
+                    "Превышено максимальное число редиректов при загрузке аудио"
+                )
+        except Exception:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            raise
 
     async def _convert_to_wav(self, input_path: str, output_path: str):
         """Конвертация в WAV формат с помощью ffmpeg"""
@@ -524,13 +718,26 @@ class AudioTranscriberGigaAM:
             },
         )
 
+    @staticmethod
+    def _extract_first_text(value: Any) -> str:
+        if isinstance(value, (list, tuple)):
+            value = value[0] if value else ""
+        if not isinstance(value, str):
+            value = str(value) if value is not None else ""
+        return value.strip()
+
     async def _transcribe_segment(
         self,
         float_tensor: torch.Tensor,
         min_segment_len: int | None = None,
         max_segment_len: int | None = None,
-    ) -> str:
-        """Транскрипция сегмента напрямую из тензора памяти, минуя файлы"""
+    ) -> Tuple[str, str]:
+        """Транскрипция сегмента напрямую из тензора памяти, минуя файлы.
+
+        Возвращает кортеж (e2e_text, raw_text):
+        - для GigaAM v4 (GigaAMDualASR) — оба выхода model.decode() ("e2e" и "raw");
+        - для legacy-моделей (GigaAMASR) — одинаковый декодированный текст в обоих полях.
+        """
         try:
             min_segment_len = int(min_segment_len or self.min_segment_len)
             max_segment_len = int(max_segment_len or self.max_segment_len)
@@ -548,12 +755,12 @@ class AudioTranscriberGigaAM:
             # Проверка минимальной длины
             if duration_ms < min_segment_len:
                 self.logger.warn(f"Слишком короткий сегмент: {duration_ms}ms")
-                return ""
+                return "", ""
 
             # Транскрипция напрямую
             loop = asyncio.get_event_loop()
 
-            def _infer():
+            def _infer() -> Tuple[str, str]:
                 with self._suppress_torch_warnings():
                     with torch.inference_mode():
                         wav = (
@@ -565,21 +772,35 @@ class AudioTranscriberGigaAM:
                             [1], wav.shape[-1], device=self.model._device
                         )
                         encoded, encoded_len = self.model.forward(wav, length)
-                        return self.model.decoding.decode(
-                            self.model.head, encoded, encoded_len
-                        )[0]
+                        if self.is_dual_head:
+                            decoded = self.model.decode(encoded, encoded_len)
+                            if isinstance(decoded, dict):
+                                e2e_text = self._extract_first_text(
+                                    decoded.get("e2e", "")
+                                )
+                                raw_text = self._extract_first_text(
+                                    decoded.get("raw", "")
+                                )
+                                if not e2e_text and raw_text:
+                                    e2e_text = raw_text
+                                if not raw_text and e2e_text:
+                                    raw_text = e2e_text
+                                return e2e_text, raw_text
+                            text = self._extract_first_text(decoded)
+                            return text, text
 
-            result = await loop.run_in_executor(None, _infer)
-            if isinstance(result, (list, tuple)):
-                result = result[0] if result else ""
-            if not isinstance(result, str):
-                result = str(result) if result is not None else ""
-            return result.strip()
+                        decoded = self.model.decoding.decode(
+                            self.model.head, encoded, encoded_len
+                        )
+                        text = self._extract_first_text(decoded)
+                        return text, text
+
+            return await loop.run_in_executor(None, _infer)
 
         except Exception as e:
             # Детальная диагностика
             self.logger.error(f"Ошибка транскрипции из памяти: {str(e)}")
-            return ""
+            return "", ""
 
     async def _process_segment(
         self,
@@ -588,12 +809,12 @@ class AudioTranscriberGigaAM:
         total_segments: int,
         min_segment_len: int | None = None,
         max_segment_len: int | None = None,
-    ) -> str:
+    ) -> Tuple[str, str]:
         """Обработка одного сегмента из памяти без сохранения на диск"""
         start_time = time.monotonic()
         duration = len(segment)
         log_prefix = f"[Сегмент {segment_num}/{total_segments} | {duration}ms]"
-        text = ""
+        texts: Tuple[str, str] = ("", "")
 
         try:
             if segment_num % 5 == 1 or segment_num == total_segments:
@@ -605,7 +826,7 @@ class AudioTranscriberGigaAM:
 
             samples = samples / (1 << (8 * segment.sample_width - 1))
 
-            text = await self._transcribe_segment(
+            texts = await self._transcribe_segment(
                 samples,
                 min_segment_len=min_segment_len,
                 max_segment_len=max_segment_len,
@@ -613,9 +834,10 @@ class AudioTranscriberGigaAM:
             del samples
 
             processing_time = round(time.monotonic() - start_time, 2)
+            preview = texts[0] or texts[1]
             self.logger.debug(
                 f"{log_prefix} Успешно обработан за {processing_time}с\n"
-                f"- Результат: {text if text else '<пусто>'}"
+                f"- Результат: {preview if preview else '<пусто>'}"
             )
 
         except Exception as e:
@@ -625,7 +847,7 @@ class AudioTranscriberGigaAM:
                 exc_info=self.config.LOG_LEVEL == "DEBUG",
             )
 
-        return text
+        return texts
 
     async def transcribe(
         self,
@@ -743,10 +965,20 @@ class AudioTranscriberGigaAM:
             # Сборка финального текста
             asr_segments = []
             text_parts = []
+            raw_parts = []
             previous_text = ""
+            previous_raw = ""
+            use_dual_e2e = self.is_dual_head and punctuation_mode != "none"
             for idx, (start, end) in enumerate(chunks):
                 seg_payload = texts[idx]
-                seg_text = (seg_payload[0] or "").strip()
+                seg_out = seg_payload[0]
+                if isinstance(seg_out, tuple):
+                    seg_e2e, seg_raw = seg_out
+                else:
+                    seg_e2e = seg_raw = seg_out
+                seg_e2e = (seg_e2e or "").strip()
+                seg_raw = (seg_raw or "").strip()
+                seg_text = seg_raw if (self.is_dual_head and punctuation_mode == "none") else seg_e2e
                 overlap_applied = bool(seg_payload[1])
                 if overlap_applied:
                     seg_text = self._trim_text_overlap(
@@ -754,22 +986,39 @@ class AudioTranscriberGigaAM:
                         seg_text,
                         allow_full_trim=False,
                     )
+                    if use_dual_e2e:
+                        seg_raw = self._trim_text_overlap(
+                            previous_raw,
+                            seg_raw,
+                            allow_full_trim=False,
+                        )
+                    else:
+                        seg_raw = seg_text
                 if self.lexicon_normalizer is not None:
                     seg_text = self.lexicon_normalizer.normalize_text(seg_text)
-                if not seg_text:
+                    if not use_dual_e2e:
+                        seg_raw = seg_text
+                if not seg_text and not seg_raw:
                     continue
+                if not seg_text:
+                    seg_text = seg_raw
+                if not seg_raw:
+                    seg_raw = seg_text
                 text_parts.append(seg_text)
+                raw_parts.append(seg_raw)
                 asr_segments.append(
                     {
                         "start": round(start / 1000.0, 3),
                         "end": round(end / 1000.0, 3),
                         "text": seg_text,
+                        "raw_text": seg_raw,
                     }
                 )
                 previous_text = seg_text
+                previous_raw = seg_raw
 
-            raw_text = self.segment_delimiter.join(text_parts).strip()
-            full_text = raw_text
+            raw_text = self.segment_delimiter.join(raw_parts).strip()
+            full_text = self.segment_delimiter.join(text_parts).strip()
 
             # Восстановление пунктуации (e2e-модели уже выводят пунктуацию — пропускаем)
             if not self.is_e2e and punctuation_mode != "none" and full_text:
@@ -896,7 +1145,10 @@ class AudioTranscriberGigaAM:
                         return None
 
                     chunk_texts = []
+                    chunk_raw_texts = []
                     previous_text = ""
+                    previous_raw = ""
+                    use_dual_e2e = self.is_dual_head and punctuation_mode != "none"
                     for sub_start, sub_end in self._split_chunk_preserving_short_tail(
                         start_ms,
                         end_ms,
@@ -931,7 +1183,7 @@ class AudioTranscriberGigaAM:
                             ),
                         )
                         segment = audio[slice_start:slice_end]
-                        text = await self._process_segment(
+                        seg_out = await self._process_segment(
                             segment,
                             idx + 1,
                             total_segments,
@@ -948,6 +1200,17 @@ class AudioTranscriberGigaAM:
                                 )
                             ),
                         )
+                        if isinstance(seg_out, tuple):
+                            seg_e2e, seg_raw = seg_out
+                        else:
+                            seg_e2e = seg_raw = seg_out
+                        seg_e2e = (seg_e2e or "").strip()
+                        seg_raw = (seg_raw or "").strip()
+                        text = (
+                            seg_raw
+                            if (self.is_dual_head and punctuation_mode == "none")
+                            else seg_e2e
+                        )
                         overlap_applied = slice_start < sub_start or slice_end > sub_end
                         if overlap_applied:
                             text = self._trim_text_overlap(
@@ -955,17 +1218,37 @@ class AudioTranscriberGigaAM:
                                 text,
                                 allow_full_trim=False,
                             )
+                            if use_dual_e2e:
+                                seg_raw = self._trim_text_overlap(
+                                    previous_raw,
+                                    seg_raw,
+                                    allow_full_trim=False,
+                                )
+                            else:
+                                seg_raw = text
                         if self.lexicon_normalizer is not None:
                             text = self.lexicon_normalizer.normalize_text(text)
-                        if text:
+                            if not use_dual_e2e:
+                                seg_raw = text
+                        if text or seg_raw:
+                            if not text:
+                                text = seg_raw
+                            if not seg_raw:
+                                seg_raw = text
                             chunk_texts.append(text.strip())
+                            chunk_raw_texts.append(seg_raw.strip())
                             previous_text = text.strip()
+                            previous_raw = seg_raw.strip()
 
-                    turn_raw = self.segment_delimiter.join(chunk_texts).strip()
-                    if not turn_raw:
+                    turn_text = self.segment_delimiter.join(chunk_texts).strip()
+                    turn_raw = self.segment_delimiter.join(chunk_raw_texts).strip()
+                    if not turn_text and not turn_raw:
                         return None
+                    if not turn_text:
+                        turn_text = turn_raw
+                    if not turn_raw:
+                        turn_raw = turn_text
 
-                    turn_text = turn_raw
                     if not self.is_e2e and punctuation_mode != "none":
                         try:
                             if self.punctuation_restorer:

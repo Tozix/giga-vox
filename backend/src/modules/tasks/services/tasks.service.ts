@@ -1,6 +1,6 @@
 import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
-import { TaskStatus } from '@prisma/client';
+import { TaskStatus, type Prisma } from '@prisma/client';
 import { randomUUID } from 'crypto';
 import * as fs from 'fs/promises';
 import { FiltersDto } from '../../../common/models/filters.dto';
@@ -8,6 +8,20 @@ import { PrismaService } from '../../../core/prisma/prisma.service';
 import { TokensService } from '../../tokens/services/tokens.service';
 import { TASK_CREATED } from '../events/task.events';
 import { CreateTaskDto } from '../models/create-task.dto';
+
+export interface TaskExtendedResult {
+  segments?: unknown[];
+  [key: string]: unknown;
+}
+
+export interface TaskCompletionPayload {
+  task_id?: string;
+  transcript_text?: string;
+  text_length?: number;
+  processing_time?: number;
+  duration_seconds?: number;
+  extended_result?: TaskExtendedResult;
+}
 
 /**
  * Сервис для управления задачами транскрибации
@@ -95,7 +109,7 @@ export class TasksService {
           status: TaskStatus.PENDING,
           audioUrl: dto.audioUrl,
           filePath,
-          taskParams: dto as any,
+          taskParams: dto as unknown as Prisma.InputJsonValue,
         },
       })
       .then((task) => {
@@ -227,7 +241,11 @@ export class TasksService {
   /**
    * Обновляет текущий статус задачи и дополнительные данные
    */
-  async updateStatus(taskId: string, status: TaskStatus, data: any = {}) {
+  async updateStatus(
+    taskId: string,
+    status: TaskStatus,
+    data: Prisma.TranscriptionTaskUpdateInput = {},
+  ) {
     return this.prisma.transcriptionTask.update({
       where: { taskId },
       data: {
@@ -455,16 +473,22 @@ export class TasksService {
   }
 
   /**
-   * Завершает задачу успешно
+   * Завершает задачу успешно (идемпотентно через условный updateMany)
    */
-  async completeTask(taskId: string, result: any) {
-    const extendedResult = result.extended_result || {};
-    if (extendedResult.segments) {
-      extendedResult.segments = extendedResult.segments.slice(0, 1000);
+  async completeTask(taskId: string, result: TaskCompletionPayload) {
+    const rawExtended: TaskExtendedResult = result.extended_result
+      ? { ...result.extended_result }
+      : {};
+    if (Array.isArray(rawExtended.segments)) {
+      rawExtended.segments = rawExtended.segments.slice(0, 1000);
     }
+    const extendedResult = rawExtended as Prisma.InputJsonObject;
 
-    const task = await this.prisma.transcriptionTask.update({
-      where: { taskId },
+    const updated = await this.prisma.transcriptionTask.updateMany({
+      where: {
+        taskId,
+        status: { in: [TaskStatus.PENDING, TaskStatus.PROCESSING] },
+      },
       data: {
         status: TaskStatus.COMPLETED,
         completedAt: new Date(),
@@ -478,7 +502,18 @@ export class TasksService {
       },
     });
 
-    if (task.tokenId) {
+    const task = await this.prisma.transcriptionTask.findUnique({
+      where: { taskId },
+    });
+
+    if (updated.count === 0) {
+      this.logger.warn(
+        `completeTask: задача ${taskId} не обновлена (статус: ${task?.status ?? 'not found'}), пропуск дубликата`,
+      );
+      return task;
+    }
+
+    if (task?.tokenId) {
       try {
         await this.tokensService.updateStatistics(
           task.tokenId,
@@ -491,15 +526,16 @@ export class TasksService {
     }
 
     // Удаляем аудиофайл после завершения
-    if (task.filePath) {
+    if (task?.filePath) {
       try {
         await fs.unlink(task.filePath);
         this.logger.log(`Удален файл после транскрибации: ${task.filePath}`);
-      } catch (e: any) {
-        if (e.code !== 'ENOENT') {
+      } catch (e: unknown) {
+        const err = e as NodeJS.ErrnoException;
+        if (err.code !== 'ENOENT') {
           this.logger.error(
             `Ошибка при удалении файла ${task.filePath}`,
-            e.stack,
+            err.stack,
           );
         }
       }
@@ -509,11 +545,14 @@ export class TasksService {
   }
 
   /**
-   * Фиксирует ошибку при выполнении задачи
+   * Фиксирует ошибку при выполнении задачи (идемпотентно через условный updateMany)
    */
   async failTask(taskId: string, error: string) {
-    const task = await this.prisma.transcriptionTask.update({
-      where: { taskId },
+    const updated = await this.prisma.transcriptionTask.updateMany({
+      where: {
+        taskId,
+        status: { in: [TaskStatus.PENDING, TaskStatus.PROCESSING] },
+      },
       data: {
         status: TaskStatus.FAILED,
         errorMessage: error,
@@ -522,18 +561,30 @@ export class TasksService {
       },
     });
 
+    const task = await this.prisma.transcriptionTask.findUnique({
+      where: { taskId },
+    });
+
+    if (updated.count === 0) {
+      this.logger.warn(
+        `failTask: задача ${taskId} не обновлена (статус: ${task?.status ?? 'not found'}), пропуск дубликата`,
+      );
+      return task;
+    }
+
     // Удаляем аудиофайл даже при ошибке, чтобы место не утекало
-    if (task.filePath) {
+    if (task?.filePath) {
       try {
         await fs.unlink(task.filePath);
         this.logger.log(
           `Удален файл при ошибке транскрибации: ${task.filePath}`,
         );
-      } catch (e: any) {
-        if (e.code !== 'ENOENT') {
+      } catch (e: unknown) {
+        const err = e as NodeJS.ErrnoException;
+        if (err.code !== 'ENOENT') {
           this.logger.error(
             `Ошибка при удалении файла ${task.filePath}`,
-            e.stack,
+            err.stack,
           );
         }
       }

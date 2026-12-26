@@ -41,7 +41,9 @@ export interface TokensPaginateResponse {
 // Tasks
 export type TaskStatus = 'PENDING' | 'PROCESSING' | 'COMPLETED' | 'FAILED'
 
-export type AsrModel =
+export type AsrModel = 'v4_rnnt' | 'v4_ctc' | 'multilingual_v2_rnnt'
+
+export type LegacyAsrModel =
   | 'v2_ctc'
   | 'v2_rnnt'
   | 'v3_ctc'
@@ -49,9 +51,17 @@ export type AsrModel =
   | 'v3_e2e_ctc'
   | 'v3_e2e_rnnt'
 
-export const E2E_MODELS: AsrModel[] = ['v3_e2e_ctc', 'v3_e2e_rnnt']
+export const DEFAULT_ASR_MODEL: AsrModel = 'v4_rnnt'
 
-export function isE2EModel(model: AsrModel | undefined): boolean {
+export const E2E_MODELS: string[] = [
+  'v4_rnnt',
+  'v4_ctc',
+  'multilingual_v2_rnnt',
+  'v3_e2e_ctc',
+  'v3_e2e_rnnt',
+]
+
+export function isE2EModel(model: string | undefined): boolean {
   return model !== undefined && E2E_MODELS.includes(model)
 }
 

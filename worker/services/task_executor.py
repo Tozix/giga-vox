@@ -138,8 +138,6 @@ async def preload_models():
     default = config.MODEL_TYPE
     if default not in to_load and default in config.ASR_MODELS:
         to_load.insert(0, default)
-    if "v3_e2e_rnnt" not in to_load and "v3_e2e_rnnt" in config.ASR_MODELS:
-        to_load.append("v3_e2e_rnnt")
     for m in to_load:
         if m in config.ASR_MODELS:
             await _get_or_load_transcriber(m)
@@ -424,44 +422,35 @@ async def _transcribe_stereo_split(
             )
 
         all_segments = []
-        for seg in result_l.get("segments", []):
-            text = (seg.get("text") or "").strip()
-            if not text:
-                continue
-            all_segments.append(
-                {
+        for speaker_id, ch_result in ((1, result_l), (2, result_r)):
+            for seg in ch_result.get("segments", []):
+                text = (seg.get("text") or "").strip()
+                if not text:
+                    continue
+                seg_item = {
                     "start": round(float(seg["start"]), 3),
                     "end": round(float(seg["end"]), 3),
                     "text": text,
-                    "speaker_id": 1,
-                    "speaker": "SPEAKER 1",
+                    "speaker_id": speaker_id,
+                    "speaker": f"SPEAKER {speaker_id}",
                 }
-            )
-        for seg in result_r.get("segments", []):
-            text = (seg.get("text") or "").strip()
-            if not text:
-                continue
-            all_segments.append(
-                {
-                    "start": round(float(seg["start"]), 3),
-                    "end": round(float(seg["end"]), 3),
-                    "text": text,
-                    "speaker_id": 2,
-                    "speaker": "SPEAKER 2",
-                }
-            )
+                seg_raw = (seg.get("raw_text") or "").strip()
+                if seg_raw:
+                    seg_item["raw_text"] = seg_raw
+                all_segments.append(seg_item)
 
         all_segments.sort(key=lambda x: x["start"])
-        raw_parts = [s["text"] for s in all_segments]
-        raw_text = " ".join(raw_parts).strip()
+        transcript_text = " ".join(s["text"] for s in all_segments).strip()
+        raw_parts = [s.get("raw_text") or s.get("text", "") for s in all_segments]
+        raw_text = " ".join(p for p in raw_parts if p).strip()
         total_processing = result_l.get("processing_time", 0) + result_r.get(
             "processing_time", 0
         )
 
         return {
-            "transcriptText": raw_text,
+            "transcriptText": transcript_text,
             "raw_text": raw_text,
-            "textLength": len(raw_text),
+            "textLength": len(transcript_text),
             "processing_time": round(total_processing, 2),
             "duration_seconds": duration_seconds,
             "segments": all_segments,

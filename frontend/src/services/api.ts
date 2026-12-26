@@ -8,6 +8,7 @@ import type {
   PunctuationMode,
   AsrModel,
   ProfileResponse,
+  QueueStateResponse,
   TaskResponse,
   TaskStatsResponse,
   TasksPaginateResponse,
@@ -107,8 +108,10 @@ class ApiService {
     if (file) formData.append('file', file)
     if (opts.audioUrl) formData.append('audioUrl', opts.audioUrl)
     if (opts.model) formData.append('model', opts.model)
-    if (!isE2EModel(opts.model)) {
-      formData.append('punctuationMode', opts.punctuationMode ?? 'basic')
+    if (opts.punctuationMode) {
+      formData.append('punctuationMode', opts.punctuationMode)
+    } else if (!isE2EModel(opts.model)) {
+      formData.append('punctuationMode', 'basic')
     }
     formData.append('diarizationEnabled', String(!!opts.diarizationEnabled))
     if (opts.diarizationEnabled) {
@@ -159,8 +162,8 @@ class ApiService {
     return res.data
   }
 
-  async getQueueState(): Promise<import('@/types/api').QueueStateResponse> {
-    const res = await this.api.get<import('@/types/api').QueueStateResponse>('/api/v1/workers/queue-state', {
+  async getQueueState(): Promise<QueueStateResponse> {
+    const res = await this.api.get<QueueStateResponse>('/api/v1/workers/queue-state', {
       timeout: 30000,
     })
     return res.data

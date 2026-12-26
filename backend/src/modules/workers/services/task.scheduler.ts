@@ -2,7 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { EventEmitter2, OnEvent } from '@nestjs/event-emitter';
 import { Cron, CronExpression, Interval } from '@nestjs/schedule';
-import { TaskStatus } from '@prisma/client';
+import { TaskStatus, type TranscriptionTask } from '@prisma/client';
 import { PrismaService } from '../../../core/prisma/prisma.service';
 import {
   TASK_CREATED,
@@ -10,8 +10,18 @@ import {
   WORKERS_CONNECTED,
   WORKERS_DISCONNECT,
 } from '../../tasks/events/task.events';
+import { DEFAULT_ASR_MODEL } from '../../tasks/models/asr-models';
 import { WorkersGateway } from './workers.gateway';
 import { WorkersService } from './workers.service';
+
+interface StoredTaskParams {
+  model?: string;
+  punctuationMode?: string;
+  diarizationEnabled?: boolean;
+  speakerMode?: string;
+  numSpeakers?: number;
+  maxSpeakers?: number;
+}
 
 @Injectable()
 export class TaskScheduler {
@@ -79,7 +89,16 @@ export class TaskScheduler {
     }
   }
 
-  private async dispatchTask(task: any, connectedIds?: string[]) {
+  private parseTaskParams(
+    raw: TranscriptionTask['taskParams'],
+  ): StoredTaskParams {
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      return raw as StoredTaskParams;
+    }
+    return {};
+  }
+
+  private async dispatchTask(task: TranscriptionTask, connectedIds?: string[]) {
     const ids = connectedIds ?? this.workersGateway.getConnectedNodeIds();
     const availableWorker = await this.workersService.findAvailableNode(ids);
 
@@ -98,6 +117,8 @@ export class TaskScheduler {
         audioUrl = `${baseUrl}/api/internal/files/${task.taskId}?token=${encodeURIComponent(nodeToken || '')}`;
       }
 
+      const taskParams = this.parseTaskParams(task.taskParams);
+
       this.offeredMap.set(task.taskId, {
         nodeId: availableWorker.nodeId,
         offeredAt: Date.now(),
@@ -108,12 +129,12 @@ export class TaskScheduler {
         .emit('task_offer', {
           task_id: task.taskId,
           audio_url: audioUrl,
-          model: task.taskParams?.['model'] || 'v3_rnnt',
-          punctuation_mode: task.taskParams?.['punctuationMode'] || 'basic',
-          diarization_enabled: task.taskParams?.['diarizationEnabled'] || false,
-          speaker_mode: task.taskParams?.['speakerMode'] || 'fixed_2',
-          num_speakers: task.taskParams?.['numSpeakers'],
-          max_speakers: task.taskParams?.['maxSpeakers'],
+          model: taskParams.model || DEFAULT_ASR_MODEL,
+          punctuation_mode: taskParams.punctuationMode || 'basic',
+          diarization_enabled: taskParams.diarizationEnabled ?? false,
+          speaker_mode: taskParams.speakerMode || 'fixed_2',
+          num_speakers: taskParams.numSpeakers,
+          max_speakers: taskParams.maxSpeakers,
           attempt: task.attempt,
         });
     }

@@ -13,6 +13,26 @@ export interface NodeStateSnapshot {
   maxQueue: number;
 }
 
+export interface WorkerResourcesPayload {
+  active_jobs?: number;
+  activeJobs?: number;
+  max_queue?: number;
+  maxQueue?: number;
+  cpu_cores?: number;
+  capacityCpu?: number;
+  cpuCores?: number;
+  mem_total_mb?: number;
+  capacityMemMb?: number;
+  memTotalMb?: number;
+  [key: string]: unknown;
+}
+
+export interface HeartbeatEventPayload {
+  resources?: WorkerResourcesPayload;
+  running_tasks?: string[];
+  [key: string]: unknown;
+}
+
 /**
  * Сервис для управления вычислительными узлами (воркерами)
  */
@@ -61,7 +81,7 @@ export class WorkersService {
    * Обновляет пульс (heartbeat) воркера с данными о ресурсах.
    * Воркер (Python) присылает snake_case: active_jobs, max_queue, cpu_cores, mem_total_mb.
    */
-  async updateHeartbeat(nodeId: string, data: any) {
+  async updateHeartbeat(nodeId: string, data?: HeartbeatEventPayload) {
     const resources = data?.resources ?? {};
     const activeJobs = resources.active_jobs ?? resources.activeJobs ?? 0;
     const maxQueue = resources.max_queue ?? resources.maxQueue ?? 4;

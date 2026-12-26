@@ -72,10 +72,23 @@ class Config:
         return os.cpu_count() or 4
 
     # GigaAM (https://github.com/salute-developers/GigaAM)
-    # ASR-модели, доступные для выбора в запросе
-    ASR_MODELS = ("v2_ctc", "v2_rnnt", "v3_ctc", "v3_rnnt", "v3_e2e_ctc", "v3_e2e_rnnt")
-    # Дефолтная модель, если клиент не передал model (обратная совместимость)
-    MODEL_TYPE = os.getenv("MODEL_TYPE", "v2_rnnt")
+    # ASR-модели v4 (dual-head: одновременно выдают e2e и raw головы)
+    ASR_V4_MODELS = ("v4_rnnt", "v4_ctc", "multilingual_v2_rnnt")
+    # Legacy ASR-модели (v2/v3, обратная совместимость)
+    ASR_LEGACY_MODELS = (
+        "v3_e2e_rnnt",
+        "v3_e2e_ctc",
+        "v3_rnnt",
+        "v3_ctc",
+        "v2_rnnt",
+        "v2_ctc",
+    )
+    # Все ASR-модели, доступные для выбора в запросе
+    ASR_MODELS = ASR_V4_MODELS + ASR_LEGACY_MODELS
+    # Модели с dual-head выходом (heads={"e2e": ..., "raw": ...})
+    DUAL_HEAD_MODELS = ASR_V4_MODELS
+    # Дефолтная модель, если клиент не передал model
+    MODEL_TYPE = os.getenv("MODEL_TYPE", "v4_rnnt")
     MODEL_PATH = os.getenv("MODEL_PATH", "./models")
     MIN_SILENCE_LEN = os.getenv("MIN_SILENCE_LEN", 1000)
     SILENCE_THRESH = os.getenv("SILENCE_THRESH", -40)
@@ -488,3 +501,37 @@ class Config:
     NODE_CPU_LIMIT_CORES = int(os.getenv("NODE_CPU_LIMIT_CORES", "0"))  # 0 = auto
     NODE_MEM_LIMIT_MB = int(os.getenv("NODE_MEM_LIMIT_MB", "0"))  # 0 = auto
     HEARTBEAT_INTERVAL_SEC = int(os.getenv("HEARTBEAT_INTERVAL_SEC", "15"))
+
+    # --- Безопасность и загрузка аудио по URL ---
+    AUDIO_URL_ALLOWED_HOSTS = os.getenv("AUDIO_URL_ALLOWED_HOSTS", "").strip()
+    # По умолчанию True для совместимости с Docker/внутренними сетями;
+    # link-local / cloud metadata (169.254.0.0/16, fe80::/10, 0.0.0.0) блокируются всегда.
+    AUDIO_URL_ALLOW_PRIVATE = str_to_bool(
+        os.getenv("AUDIO_URL_ALLOW_PRIVATE", "True")
+    )
+    MAX_AUDIO_DOWNLOAD_MB = int(os.getenv("MAX_AUDIO_DOWNLOAD_MB", "200"))
+    AUDIO_DOWNLOAD_TIMEOUT_SEC = int(
+        os.getenv("AUDIO_DOWNLOAD_TIMEOUT_SEC", "120")
+    )
+
+    def validate_runtime_security(self=None) -> None:
+        """Fail-fast проверка критичных security-настроек в prod/Docker."""
+        target = self if self is not None else Config
+        is_prod = (
+            os.path.exists("/.dockerenv")
+            or os.getenv("DOCKER_ENV", "false").strip().lower() == "true"
+            or os.getenv("ENVIRONMENT", "").strip().lower() == "production"
+            or os.getenv("NODE_ENV", "").strip().lower() == "production"
+        )
+        token = str(getattr(target, "NODE_TOKEN", "") or "").strip()
+        if token in ("", "change_me_node_secret"):
+            if is_prod:
+                raise RuntimeError(
+                    "NODE_TOKEN не задан или использует небезопасное значение по умолчанию "
+                    "('change_me_node_secret') в production/Docker окружении. "
+                    "Установите надёжный NODE_TOKEN в переменных окружения."
+                )
+            logger.warn(
+                "NODE_TOKEN не задан или использует значение по умолчанию; "
+                "для production/Docker необходимо задать уникальный NODE_TOKEN."
+            )

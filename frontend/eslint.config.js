@@ -5,7 +5,7 @@ import reactRefresh from 'eslint-plugin-react-refresh'
 
 export default [
   {
-    ignores: ['dist', '.eslintrc.cjs'],
+    ignores: ['dist'],
   },
   {
     files: ['**/*.{ts,tsx}'],
