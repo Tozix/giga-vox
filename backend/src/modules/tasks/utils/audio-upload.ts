@@ -4,6 +4,7 @@ import { randomUUID } from 'crypto';
 import { mkdirSync } from 'fs';
 import { diskStorage } from 'multer';
 import { extname } from 'path';
+import { getServerLimits } from '../../../core/config/server-limits';
 
 export const ALLOWED_AUDIO_EXTENSIONS = new Set<string>([
   '.mp3',
@@ -75,8 +76,9 @@ export function audioFileFilter(
 
 export function createAudioUploadOptions(): MulterOptions {
   const uploadDir = process.env.UPLOAD_DIR || './uploads';
+  const limits = getServerLimits();
   return {
-    limits: { fileSize: 200 * 1024 * 1024 }, // 200 МБ
+    limits: { fileSize: limits.maxFileSizeMb * 1024 * 1024 },
     fileFilter: audioFileFilter,
     storage: diskStorage({
       destination: (_req, _file, cb) => {

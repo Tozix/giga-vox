@@ -20,11 +20,12 @@
 
 ## Основные маршруты API
 
-Полная интерактивная спецификация доступна в Swagger UI: `GET /api/docs`.
+Полная интерактивная спецификация доступна в Swagger UI: `GET /api/docs`, машиночитаемые спецификации OpenAPI 3.0 — `GET /api/docs-json` и `GET /api/docs-yaml`, живая сводка лимитов и возможностей кластера — `GET /api/v1/info`.
 
 | Группа | Маршруты | Назначение |
 | --- | --- | --- |
-| **Health** | `GET /`, `GET /api/health` | Состояние сервиса и БД |
+| **Health & Info** | `GET /`, `GET /api/health`, `GET /api/v1/info` | Состояние сервиса/БД и публичная информация о лимитах, моделях и кластере |
+| **OpenAPI** | `GET /api/docs`, `GET /api/docs-json`, `GET /api/docs-yaml` | Swagger UI и машиночитаемая спецификация OpenAPI 3.0 (JSON / YAML) |
 | **Auth** | `POST /api/v1/auth/login`, `GET /api/v1/auth/profile`, `POST /api/v1/auth/logout` | JWT-авторизация администратора |
 | **Transcription** | `POST /api/v1/transcription/submit`, `POST /api/v1/transcription/transcribe/file`, `POST /api/v1/transcription/transcribe/url` | Постановка задачи в очередь (файл или URL; legacy-алиасы `v3_*`/`v2_*` маппятся на `v4_rnnt`) |
 | **Tasks** | `GET /api/v1/transcription/task/:taskId`, `POST /api/v1/transcription/task/:taskId/retry`, `GET /api/v1/transcription/task/:taskId/audio` | Статус, результат, повторный запуск и потоковое воспроизведение аудио |
@@ -43,6 +44,7 @@
 - `API_PUBLIC_URL`, `CORS_ORIGINS`, `UPLOAD_DIR`
 - `JWT_SECRET`, `JWT_EXPIRES_IN`, `NODE_TOKEN`, `ADMIN_USERNAME`, `ADMIN_PASSWORD`
 - `DIARIZATION_FEATURE_ENABLED` (`false` по умолчанию)
+- Опциональные лимиты: `RATE_LIMIT_TTL_SEC` (`60`), `RATE_LIMIT_MAX_REQUESTS` (`120`), `MAX_AUDIO_UPLOAD_MB` (`200`), `MAX_AUDIO_DURATION_SEC` (`7200`)
 
 ## Команды разработки
 

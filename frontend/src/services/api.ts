@@ -12,6 +12,7 @@ import type {
   ProfileResponse,
   PunctuationMode,
   QueueStateResponse,
+  ServerInfoResponse,
   SpeakerMode,
   TaskResponse,
   TaskStatsResponse,
@@ -113,9 +114,14 @@ class ApiService {
     return localStorage.getItem('admin_token')
   }
 
-  // ── Health ────────────────────────────────────────────
+  // ── Health & Info ─────────────────────────────────────
   async getHealth(): Promise<HealthResponse> {
     const res = await this.api.get<HealthResponse>('/api/health')
+    return res.data
+  }
+
+  async getServerInfo(): Promise<ServerInfoResponse> {
+    const res = await this.api.get<ServerInfoResponse>('/api/v1/info')
     return res.data
   }
 

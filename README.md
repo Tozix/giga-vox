@@ -7,7 +7,7 @@ Giga-Vox — распределённая **CPU-only** система транс
 Проект состоит из трёх независимых компонентов:
 
 1. **Master Node (`backend/`) — NestJS 12 + Node.js 24 + PostgreSQL 17 + Prisma 7.10.1**
-   - REST API + Swagger (`/api/docs`) с обратной совместимостью по маршрутам и legacy-алиасам моделей (`v3_*`, `v2_*` → `v4_rnnt`).
+   - REST API + OpenAPI 3.0 (`/api/docs`, машиночитаемые `/api/docs-json` и `/api/docs-yaml`) + публичная сводка лимитов и возможностей кластера `GET /api/v1/info`, обратная совместимость по маршрутам и legacy-алиасам моделей (`v3_*`, `v2_*` → `v4_rnnt`).
    - Чистый WebSocket `/ws/node` (`@nestjs/platform-ws` / `ws`, JSON-конверт `{ event, data }`, нативный `ping`/`pong`, авторизация через `Authorization: Bearer <NODE_TOKEN>` и `X-Node-Id`).
    - Стриминг прогресса и событий кластера по Server-Sent Events (`/api/v1/transcription/events` и `/api/v1/transcription/task/:taskId/events`) без передачи токенов в query-параметрах.
    - Capability-aware планировщик задач (`TaskScheduler`), аудит-события `TaskEvent`, повторный запуск (`POST /api/v1/transcription/task/:taskId/retry`), автоматическая очистка временных загрузок.

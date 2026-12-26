@@ -25,6 +25,7 @@ import { existsSync } from 'fs';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import { FiltersDto } from '../../../common/models/filters.dto';
+import { UPLOAD_RETENTION_HOURS } from '../../../core/config/server-limits';
 import { PrismaService } from '../../../core/prisma/prisma.service';
 import { isPathInsideDir } from '../../../core/utils/crypto.util';
 import { TokensService } from '../../tokens/services/tokens.service';
@@ -97,7 +98,7 @@ export interface TaskStatsSummary {
   processing: number;
 }
 
-const ORPHAN_UPLOAD_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const ORPHAN_UPLOAD_MAX_AGE_MS = UPLOAD_RETENTION_HOURS * 60 * 60 * 1000;
 
 /**
  * Сервис для управления задачами транскрибации

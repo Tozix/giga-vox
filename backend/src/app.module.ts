@@ -6,6 +6,7 @@ import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
 import configuration from './core/config/configuration';
+import { getServerLimits } from './core/config/server-limits';
 import { CoreModule } from './core/core.module';
 import { AuthModule } from './modules/auth/auth.module';
 import { TasksModule } from './modules/tasks/tasks.module';
@@ -19,12 +20,17 @@ import { WorkersModule } from './modules/workers/workers.module';
       load: [configuration],
     }),
     EventEmitterModule.forRoot(),
-    ThrottlerModule.forRoot([
-      {
-        ttl: 60000,
-        limit: 120,
+    ThrottlerModule.forRootAsync({
+      useFactory: () => {
+        const limits = getServerLimits();
+        return [
+          {
+            ttl: limits.rateLimitTtlMs,
+            limit: limits.rateLimitMaxRequests,
+          },
+        ];
       },
-    ]),
+    }),
     CoreModule,
     AuthModule,
     TasksModule,

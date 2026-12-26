@@ -54,10 +54,7 @@ import { TaskResponseDto } from './models/task-response.dto';
 import { TaskStatsResponseDto } from './models/task-stats-response.dto';
 import { TasksPaginateDto } from './models/tasks-paginate.dto';
 import { TasksService } from './services/tasks.service';
-import {
-  AUDIO_EXTENSION_TO_MIME,
-  createAudioUploadOptions,
-} from './utils/audio-upload';
+import { AUDIO_EXTENSION_TO_MIME } from './utils/audio-upload';
 
 const SSE_KEEPALIVE_INTERVAL_MS = 15_000;
 
@@ -98,14 +95,16 @@ export class TasksController {
    */
   @Post('submit')
   @ApiOperation({
-    summary: 'Создать задачу на транскрибацию',
+    summary: 'Создать задачу на транскрибацию (camelCase)',
     description:
-      'Основной эндпоинт для запуска процесса распознавания речи. ' +
-      'Принимает аудиофайл (file) или ссылку (audioUrl). Требуется JWT авторизация.',
+      'Основной эндпоинт для постановки задачи в FIFO-очередь PostgreSQL. ' +
+      'Принимает multipart/form-data в **camelCase** (`file` или `audioUrl`, `model`, `punctuationMode`, `diarizationEnabled`, `speakerMode`, `numSpeakers`, `maxSpeakers`). ' +
+      'Включена строгая валидация `forbidNonWhitelisted: true` — поля в snake_case будут отклонены (400). ' +
+      'Требуется `Authorization: Bearer <API_TOKEN>`.',
   })
   @ApiConsumes('multipart/form-data')
   @ApiBody({
-    description: 'Параметры транскрибации и аудиофайл',
+    description: 'Параметры транскрибации (camelCase) и аудиофайл',
     type: CreateTaskDto,
     examples: {
       url_example: {
@@ -131,14 +130,23 @@ export class TasksController {
     description: 'Задача успешно создана и поставлена в очередь выполнения',
     type: TaskResponseDto,
   })
-  @ApiResponse({ status: 400, description: 'Неверные параметры запроса' })
+  @ApiResponse({
+    status: 400,
+    description:
+      'Неверные параметры запроса / неизвестные поля (forbidNonWhitelisted) / неподдерживаемый формат / DIARIZATION_DISABLED',
+  })
   @ApiResponse({ status: 401, description: 'Неавторизованный запрос' })
   @ApiResponse({ status: 409, description: 'Дубликат активной задачи' })
   @ApiResponse({
-    status: 503,
-    description: 'Нет доступных воркеров с поддержкой диаризации',
+    status: 429,
+    description: 'Превышен лимит запросов (rate limit) — повторите с backoff',
   })
-  @UseInterceptors(FileInterceptor('file', createAudioUploadOptions()))
+  @ApiResponse({
+    status: 503,
+    description:
+      'DIARIZATION_UNAVAILABLE — нет доступных онлайн-воркеров с поддержкой диаризации',
+  })
+  @UseInterceptors(FileInterceptor('file'))
   async submitTask(
     @UploadedFile() file: Express.Multer.File | undefined,
     @Body() dto: CreateTaskDto,
@@ -154,9 +162,10 @@ export class TasksController {
    */
   @Post('transcribe/file')
   @ApiOperation({
-    summary: 'Транскрибация файла (обратная совместимость)',
+    summary: 'Транскрибация файла (snake_case)',
     description:
-      'Аналог /submit в snake_case формате. Принимает аудиофайл через multipart/form-data.',
+      'Аналог `/submit` с параметрами строго в **snake_case** (`file`, `model`, `punctuation_mode`, `diarization_enabled`, `speaker_mode`, `num_speakers`, `max_speakers`) через `multipart/form-data`. ' +
+      'Включена строгая валидация `forbidNonWhitelisted: true` — camelCase-поля отклоняются (400).',
   })
   @ApiConsumes('multipart/form-data')
   @ApiBody({
@@ -168,13 +177,23 @@ export class TasksController {
     description: 'Задача успешно создана и поставлена в очередь',
     type: TaskResponseDto,
   })
-  @ApiResponse({ status: 400, description: 'Неверные параметры или файл' })
+  @ApiResponse({
+    status: 400,
+    description:
+      'Неверные параметры, отсутствует файл, неподдерживаемый формат или DIARIZATION_DISABLED',
+  })
+  @ApiResponse({ status: 401, description: 'Неавторизованный запрос' })
   @ApiResponse({ status: 409, description: 'Дубликат активной задачи' })
   @ApiResponse({
-    status: 503,
-    description: 'Нет доступных воркеров с поддержкой диаризации',
+    status: 429,
+    description: 'Превышен лимит запросов (rate limit) — повторите с backoff',
   })
-  @UseInterceptors(FileInterceptor('file', createAudioUploadOptions()))
+  @ApiResponse({
+    status: 503,
+    description:
+      'DIARIZATION_UNAVAILABLE — нет доступных онлайн-воркеров с поддержкой диаризации',
+  })
+  @UseInterceptors(FileInterceptor('file'))
   async transcribeFileDirect(
     @UploadedFile() file: Express.Multer.File | undefined,
     @Body() dto: DirectTranscribeFileDto,
@@ -202,9 +221,10 @@ export class TasksController {
    */
   @Post('transcribe/url')
   @ApiOperation({
-    summary: 'Транскрибация по URL (обратная совместимость)',
+    summary: 'Транскрибация по URL (snake_case)',
     description:
-      'Создание задачи транскрибации по прямой HTTP/HTTPS ссылке в формате snake_case.',
+      'Создание задачи транскрибации по прямой HTTP/HTTPS ссылке (`application/json`) с полями строго в **snake_case** (`audio_url`, `model`, `punctuation_mode`, `diarization_enabled`, `speaker_mode`, `num_speakers`, `max_speakers`). ' +
+      'Включена строгая валидация `forbidNonWhitelisted: true` — camelCase-поля отклоняются (400).',
   })
   @ApiBody({
     description: 'URL аудиофайла и параметры (snake_case)',
@@ -215,11 +235,21 @@ export class TasksController {
     description: 'Задача успешно создана и поставлена в очередь',
     type: TaskResponseDto,
   })
-  @ApiResponse({ status: 400, description: 'Неверные параметры запроса' })
+  @ApiResponse({
+    status: 400,
+    description:
+      'Неверные параметры запроса / неизвестные поля (forbidNonWhitelisted) / DIARIZATION_DISABLED',
+  })
+  @ApiResponse({ status: 401, description: 'Неавторизованный запрос' })
   @ApiResponse({ status: 409, description: 'Дубликат активной задачи' })
   @ApiResponse({
+    status: 429,
+    description: 'Превышен лимит запросов (rate limit) — повторите с backoff',
+  })
+  @ApiResponse({
     status: 503,
-    description: 'Нет доступных воркеров с поддержкой диаризации',
+    description:
+      'DIARIZATION_UNAVAILABLE — нет доступных онлайн-воркеров с поддержкой диаризации',
   })
   async transcribeUrlDirect(
     @Body() dto: DirectTranscribeUrlDto,
@@ -247,12 +277,19 @@ export class TasksController {
   @ApiOperation({
     summary: 'SSE-поток событий кластера',
     description:
-      'Поток Server-Sent Events (task.updated, task.event, workers.updated). ' +
-      'Авторизация через заголовок Authorization: Bearer <JWT>. Для API-токенов события фильтруются по tokenId.',
+      'Поток Server-Sent Events (`text/event-stream`, `X-Accel-Buffering: no`, keepalive каждые 15 с). ' +
+      'События: `task.updated` (изменение статуса/прогресса задачи), `task.event` (аудит-события жизненного цикла), `workers.updated` (слоты и воркеры кластера). ' +
+      'Авторизация строго через заголовок `Authorization: Bearer <token>` (используйте fetch-стриминг; query-токены запрещены). Для API-токенов события фильтруются по `tokenId`.',
   })
   @ApiResponse({
     status: 200,
-    description: 'text/event-stream поток событий',
+    description:
+      'text/event-stream поток событий (`task.updated`, `task.event`, `workers.updated`)',
+  })
+  @ApiResponse({ status: 401, description: 'Неавторизованный запрос' })
+  @ApiResponse({
+    status: 429,
+    description: 'Превышен лимит запросов (rate limit)',
   })
   streamClusterEvents(
     @Request() req: AuthenticatedRequest,
@@ -307,14 +344,22 @@ export class TasksController {
   @ApiOperation({
     summary: 'SSE-поток событий конкретной задачи',
     description:
-      'Подписка на task.updated и task.event для одной задачи. Автоматически закрывается после COMPLETED или FAILED.',
+      'Подписка на `task.updated` и `task.event` для одной задачи (`text/event-stream`, keepalive каждые 15 с). ' +
+      'Сразу после подключения отправляет актуальный снимок `task.updated` и автоматически закрывает соединение после перехода в `COMPLETED` или `FAILED`. ' +
+      'Авторизация строго через заголовок `Authorization: Bearer <token>`.',
   })
   @ApiResponse({
     status: 200,
-    description: 'text/event-stream поток событий задачи',
+    description:
+      'text/event-stream поток событий задачи (`task.updated`, `task.event`)',
   })
+  @ApiResponse({ status: 401, description: 'Неавторизованный запрос' })
   @ApiResponse({ status: 403, description: 'Нет доступа к задаче' })
   @ApiResponse({ status: 404, description: 'Задача не найдена' })
+  @ApiResponse({
+    status: 429,
+    description: 'Превышен лимит запросов (rate limit)',
+  })
   async streamTaskEvents(
     @Param('taskId') taskId: string,
     @Request() req: AuthenticatedRequest,
@@ -417,8 +462,13 @@ export class TasksController {
     status: 400,
     description: 'Задача не в статусе FAILED или аудиофайл недоступен',
   })
+  @ApiResponse({ status: 401, description: 'Неавторизованный запрос' })
   @ApiResponse({ status: 403, description: 'Нет доступа к задаче' })
   @ApiResponse({ status: 404, description: 'Задача не найдена' })
+  @ApiResponse({
+    status: 429,
+    description: 'Превышен лимит запросов (rate limit)',
+  })
   async retryTask(
     @Param('taskId') taskId: string,
     @Request() req: AuthenticatedRequest,
@@ -535,6 +585,10 @@ export class TasksController {
   @ApiResponse({ status: 403, description: 'Нет доступа к задаче' })
   @ApiResponse({ status: 404, description: 'Задача с таким ID не найдена' })
   @ApiResponse({ status: 401, description: 'Неавторизованный запрос' })
+  @ApiResponse({
+    status: 429,
+    description: 'Превышен лимит запросов (rate limit)',
+  })
   async getTask(
     @Param('taskId') taskId: string,
     @Request() req: AuthenticatedRequest,

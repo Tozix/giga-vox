@@ -26,6 +26,66 @@ export interface HealthResponse {
   diarizationFeatureEnabled: boolean
 }
 
+// Server Info
+export interface ServerInfoResponse {
+  service: {
+    name: string
+    version: string
+    engine: string
+    runtime: string
+  }
+  auth: {
+    scheme: string
+    header: string
+    queryTokenAllowed: boolean
+    note: string
+  }
+  limits: {
+    rateLimitMaxRequests: number
+    rateLimitWindowSeconds: number
+    maxFileSizeMb: number
+    maxAudioDurationSeconds: number
+    taskLeaseTimeoutSeconds: number
+    maxTaskAttempts: number
+    uploadRetentionHours: number
+    supportedAudioFormats: string[]
+  }
+  queue: {
+    mode: string
+    storage: string
+    autoRetryOnWorkerFailure: boolean
+    maxAttempts: number
+    diarizationUnavailableBehavior: string
+  }
+  cluster: {
+    onlineWorkers: number
+    totalSlots: number
+    availableSlots: number
+    models: string[]
+    defaultModel: string
+    legacyModelAliases: string[]
+    punctuationModes: string[]
+    diarizationFeatureEnabled: boolean
+    diarizationAvailable: boolean
+    diarizationReason: string | null
+  }
+  endpoints: {
+    openapiJson: string
+    openapiYaml: string
+    swaggerUi: string
+    health: string
+    info: string
+    submit: string
+    transcribeFile: string
+    transcribeUrl: string
+    taskStatus: string
+    taskRetry: string
+    eventsStream: string
+    taskEventsStream: string
+  }
+  integrationNotes: string[]
+}
+
 // Tokens
 export interface ApiToken {
   id: string

@@ -7,6 +7,7 @@ import {
   TaskStatus,
   type TranscriptionTask,
 } from '@prisma/client';
+import { TASK_LEASE_TIMEOUT_SECONDS } from '../../../core/config/server-limits';
 import { PrismaService } from '../../../core/prisma/prisma.service';
 import {
   TASK_CREATED,
@@ -248,7 +249,9 @@ export class TaskScheduler {
         status: TaskStatus.PROCESSING,
         assignedNodeId: nodeId,
         startedAt,
-        leaseExpiresAt: new Date(Date.now() + 30 * 60 * 1000),
+        leaseExpiresAt: new Date(
+          Date.now() + TASK_LEASE_TIMEOUT_SECONDS * 1000,
+        ),
       },
     });
 
