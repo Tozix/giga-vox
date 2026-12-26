@@ -23,6 +23,27 @@ Giga-Vox — распределённая **CPU-only** система транс
    - Трёхуровневая опциональная диаризация (по умолчанию выключена на этапе сборки, рантайма и Master) + акустический voiceprint matching (`worker/voiceprints/`).
    - SSRF-защищённый загрузчик аудио (проверка IP после DNS-резолва против DNS-rebinding, запрет cloud metadata/link-local, allowlist хостов, лимит размера и таймауты).
 
+## Очередь задач и производительность (CPU-only)
+
+### Как работает очередь
+
+- Все входящие запросы на транскрибацию (`POST /api/v1/transcription/submit`, `/transcribe/file`, `/transcribe/url`) сохраняются в PostgreSQL со статусом `PENDING`.
+- Пока подключённые воркеры заняты (`activeJobs >= MAX_CONCURRENT_JOBS`), остальные задачи ждут в FIFO-очереди и автоматически разбираются планировщиком `TaskScheduler` по мере освобождения слотов.
+- При сбое воркера или истечении lease-таймаута задача возвращается в `PENDING` и повторно назначается до `maxAttempts = 3`.
+- **Исключение:** запросы с `diarizationEnabled: true` при отключённой на Master (`DIARIZATION_FEATURE_ENABLED=false`) или недоступной на воркерах диаризации не ставятся в очередь, а сразу возвращают `400` / `503`.
+
+### Замеры на CPU (2 vCPU, `GigaAM v4 RNN-T INT8`)
+
+| Режим | RTF (меньше — быстрее) | 1 мин аудио | Пиковый RSS (idle) | Размер моделей |
+| --- | --- | --- | --- | --- |
+| **Базовый CPU ASR** (без диаризации) | **`0.04–0.10`** (~10–25× реального времени) | ~2.5–6 сек | **~440–505 МБ** (~340 МБ в покое) | **237 МБ** |
+| **С опциональной диаризацией** (`-tags diarization`) | ~**`0.27`** | ~16 сек | ~**808 МБ** | **282 МБ** |
+
+### Подбор `MAX_CONCURRENT_JOBS` для 2 vCPU
+
+- `MAX_CONCURRENT_JOBS=1` (`ONNX_NUM_THREADS=2`) — минимальная задержка обработки каждой отдельной задачи.
+- `MAX_CONCURRENT_JOBS=2` (`ONNX_NUM_THREADS=1`) — короткие аудиофайлы не ждут в очереди, пока обрабатывается длинная запись.
+
 ## Требования
 
 - **Docker** и **Docker Compose** (v2+)
@@ -99,10 +120,18 @@ cp worker/.env.example worker/.env
 ./deploy-worker.sh
 ```
 
+При ручном запуске через Docker Compose v5 передавайте `--env-file ./worker/.env`, чтобы подставлялись `MASTER_WS_URL`, `NODE_ID` и `NODE_TOKEN`:
+
+```bash
+docker compose --env-file ./worker/.env -f docker-compose.worker.yml up -d --build
+```
+
+Если Master и Worker работают на одном VPS без hairpin NAT, добавьте в сервис `worker` в `docker-compose.worker.yml` маппинг `extra_hosts: ["your-domain.com:host-gateway"]` (подробнее в [`deploy/README.md`](deploy/README.md)).
+
 Для включения опциональной CPU-диаризации:
 1. Соберите образ с флагом `ENABLE_DIARIZATION=true`:
    ```bash
-   ENABLE_DIARIZATION=true docker compose -f docker-compose.worker.yml up -d --build
+   ENABLE_DIARIZATION=true docker compose --env-file ./worker/.env -f docker-compose.worker.yml up -d --build
    ```
 2. Включите `DIARIZATION_ENABLED=true` в `worker/.env` и `DIARIZATION_FEATURE_ENABLED=true` в `.env` на Master.
 
@@ -127,11 +156,14 @@ OUTPUT_DIR=/var/www/gigavox ./build-frontend.sh
 
 ## Документация
 
+- [`backend/README.md`](backend/README.md) — Master Node (NestJS 12, Prisma 7, REST/WS/SSE API)
+- [`frontend/README.md`](frontend/README.md) — Веб-студия (React 19.3, Vite 8.4, TailwindCSS 4.3)
+- [`worker/README.md`](worker/README.md) — Go 1.26 CPU-воркер (GigaAM v4 INT8, VAD, диаризация, лимиты)
 - [`docs/README.md`](docs/README.md) — общий индекс документации
 - [`docs/DIARIZATION.md`](docs/DIARIZATION.md) — 3-уровневая опциональная диаризация, FID-датасет и правила качества
 - [`docs/VOICEPRINT.md`](docs/VOICEPRINT.md) — акустические voiceprint-профили операторов в Go-воркере
 - [`docs/PROD_UPGRADE.md`](docs/PROD_UPGRADE.md) — чек-лист обновления и миграции продакшена
 - [`docs/RECOMMENDATIONS.md`](docs/RECOMMENDATIONS.md) — статус аудита безопасности и roadmap
-- [`deploy/README.md`](deploy/README.md) — настройка Nginx (`/ws/node`, SSE) и деплой
+- [`deploy/README.md`](deploy/README.md) — настройка Nginx (`/ws/node`, SSE), SSL и деплой
 - [`frontend/DESIGN.md`](frontend/DESIGN.md) — дизайн-система веб-студии
 - [`AGENTS.md`](AGENTS.md) — справочник по командам, архитектуре и конвенциям проекта

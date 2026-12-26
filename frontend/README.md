@@ -1,144 +1,88 @@
-# GigaAM Transcription Frontend
+# Giga-Vox Web Studio (Frontend)
 
-Фронтенд-приложение для работы с GigaAM Transcription API. Предоставляет интерфейс для транскрибации аудио, управления API токенами и просмотра статистики использования.
+Веб-студия транскрибации речи и управления кластером Giga-Vox на базе **React 19.3**, **Vite 8.4** и **TailwindCSS 4.3**.
 
-## 🚀 Возможности
+## Стек
 
-- **Авторизация**: JWT авторизация с защищенными роутами
-- **Транскрибация**: Загрузка аудиофайлов и обработка по URL
-- **Отслеживание задач**: Мониторинг статуса транскрибации в реальном времени
-- **Управление токенами**: Создание, редактирование и деактивация API токенов
-- **Статистика**: Визуализация использования токенов с графиками
+- **UI & Build:** React 19.3, TypeScript 5.9, Vite 8.4, TailwindCSS 4.3 (`@tailwindcss/vite`), Lucide React
+- **Роутинг и данные:** React Router 7 (lazy routes + `manualChunks`), TanStack Query 5, Axios
+- **Визуализация:** Recharts 3
+- **Realtime:** fetch-based SSE с заголовком `Authorization: Bearer` (без токенов в URL) и автоматическим fallback на поллинг
+- **Дизайн-система:** [`DESIGN.md`](DESIGN.md)
 
-## 🛠 Технологии
+## Экраны приложения (7 маршрутов)
 
-- React 18
-- TypeScript
-- Vite
-- React Router
-- Axios
-- Tailwind CSS
-- Recharts (графики)
+1. **`/login` (`LoginPage`)** — авторизация администратора (JWT, учётные данные задаются через `ADMIN_USERNAME` / `ADMIN_PASSWORD` на Master).
+2. **`/` (`TranscriptionPage`)** — студия транскрибации: drag-and-drop загрузка и отправка по URL, выбор модели (`v4_rnnt` / `v4_ctc`) и пунктуации, отображение capabilities кластера (`GET /api/v1/workers/capabilities`), live-прогресс по SSE, интерактивный аудиоплеер с переходом по таймкодам, режимы просмотра (текст / сегменты / диалог), поиск и экспорт в `.txt`, `.srt`, `.vtt`, `.json`.
+3. **`/tasks` (`ActiveTasksPage`)** — активные задачи и история с таймлайном `TaskEvent`, фильтрацией и повторным запуском (`retry`).
+4. **`/monitoring` (`MonitoringPage`)** — мониторинг подключённых CPU-воркеров (CPU, RAM, активные слоты, capabilities) и состояние очереди.
+5. **`/admin` (`AdminPage`)** — управление API-токенами (создание, редактирование, деактивация).
+6. **`/statistics` (`StatisticsPage`)** — графики и сводная аналитика использования токенов на Recharts 3.
+7. **`/docs` (`DocsPage`)** — встроенная документация по API и примеры интеграции.
 
-## 📋 Требования
+## Структура проекта
 
-- Node.js 18+
-- npm или yarn
-
-## 🔧 Установка и запуск
-
-### 1. Клонирование и установка зависимостей
-
-```bash
-npm install
-```
-
-### 2. Настройка переменных окружения
-
-Создайте файл `.env` на основе `env.example`:
-
-```bash
-cp env.example .env
-```
-
-Отредактируйте `.env`:
-
-```env
-VITE_API_URL=http://localhost:8000
-VITE_APP_TITLE=GigaAM Transcription
-```
-
-### 3. Запуск приложения
-
-```bash
-# Режим разработки
-npm run dev
-
-# Сборка для продакшена
-npm run build
-
-# Просмотр сборки
-npm run preview
-```
-
-Приложение будет доступно по адресу: http://localhost:5173
-
-## 📚 Структура проекта
-
-```
+```text
 src/
-├── components/          # Переиспользуемые компоненты
-│   ├── Layout.tsx      # Основной layout с навигацией
-│   └── ProtectedRoute.tsx  # Защищенные роуты
-├── context/            # React контексты
-│   └── AuthContext.tsx # Контекст авторизации
-├── pages/              # Страницы приложения
-│   ├── LoginPage.tsx   # Страница входа
-│   ├── TranscriptionPage.tsx  # Страница транскрибации
-│   ├── AdminPage.tsx   # Админ панель (токены)
-│   └── StatisticsPage.tsx  # Статистика использования
-├── services/           # API сервисы
-│   └── api.ts         # API клиент
-├── types/              # TypeScript типы
-│   └── api.ts         # Типы API
-├── App.tsx            # Главный компонент
-├── main.tsx           # Точка входа
-├── config.ts          # Конфигурация
-└── index.css          # Глобальные стили
+├── components/
+│   ├── ui/               # Общие UI-примитивы (Badge, Button, Card, Drawer, Dropzone,
+│   │                     # EmptyState, ErrorBoundary, Input, Modal, Select, Skeleton, Switch, Tabs, Toast)
+│   ├── Layout.tsx        # Оболочка навигации
+│   └── ProtectedRoute.tsx
+├── features/             # Доменные модули
+│   ├── auth/
+│   ├── transcription/
+│   ├── tasks/
+│   ├── workers/
+│   ├── tokens/
+│   ├── statistics/
+│   └── docs/
+├── pages/                # Lazy-загружаемые страницы (7 экранов)
+├── context/              # AuthContext
+├── services/             # HTTP и fetch-SSE клиенты
+├── types/                # TypeScript-контракты API
+├── utils/                # Форматирование, экспорт (.txt/.srt/.vtt/.json)
+├── App.tsx
+├── main.tsx
+├── config.ts
+└── index.css
 ```
 
-## 🔐 Использование
+## Локальный запуск
 
-### Авторизация
+Требуется **Node.js 24+** и запущенный Master API (по умолчанию `http://localhost:3000`).
 
-1. Откройте приложение и перейдите на страницу входа
-2. Введите учетные данные админа (по умолчанию: `admin` / `admin`)
-3. После успешной авторизации вы будете перенаправлены на главную страницу
+```bash
+cd frontend
+cp env.example .env
+npm ci
+npm run dev
+```
 
-### Транскрибация
+Приложение откроется на `http://localhost:5173`.
 
-1. Перейдите на страницу "Транскрибация"
-2. Введите API токен (созданный в админ панели)
-3. Выберите режим: загрузка файла или по URL
-4. Отправьте задачу на транскрибацию
-5. Статус задачи обновляется автоматически
+### Переменные окружения (`env.example`)
 
-### Управление токенами
+- `VITE_API_URL` — базовый URL Master API (по умолчанию `http://localhost:3000`; в production при работе за одним Nginx можно оставить пустым для относительных запросов на тот же origin).
+- `VITE_APP_TITLE` — заголовок приложения (по умолчанию `Giga-Vox`).
 
-1. Перейдите в раздел "Управление токенами"
-2. Нажмите "Создать токен" для создания нового API токена
-3. Используйте кнопки редактирования/деактивации для управления токенами
-4. Скопируйте токен для использования в транскрибации
+## Скрипты
 
-### Статистика
+```bash
+npm run dev       # Vite dev server
+npm run build     # Проверка типов (tsc) и production-сборка (dist/)
+npm run preview   # Локальный просмотр собранного dist/
+npm run lint      # ESLint 10 (--max-warnings 0)
+```
 
-1. Перейдите в раздел "Статистика"
-2. Выберите токен из списка
-3. Просмотрите общую статистику и графики использования
+## Сборка статики для production (Nginx)
 
-## 🔧 Конфигурация
+Рекомендуемый способ — через корневой скрипт `build-frontend.sh` (собирает артефакт в контейнере Node 24 и копирует в целевой каталог):
 
-Все настройки API находятся в файле `.env`:
+```bash
+cp frontend/env.example frontend/.env
+# Укажите VITE_API_URL=https://your-domain.com (или оставьте пустым для same-origin)
+OUTPUT_DIR=/var/www/gigavox ./build-frontend.sh
+```
 
-- `VITE_API_URL` - URL бэкенд API (по умолчанию: `http://localhost:8000`)
-- `VITE_APP_TITLE` - Название приложения
-
-## 📝 Скрипты
-
-- `npm run dev` - Запуск в режиме разработки
-- `npm run build` - Сборка для продакшена
-- `npm run preview` - Просмотр продакшн сборки
-- `npm run lint` - Проверка кода линтером
-
-## 🐛 Отладка
-
-При возникновении проблем:
-
-1. Проверьте, что бэкенд API запущен и доступен по адресу из `.env`
-2. Убедитесь, что токен авторизации сохранен в localStorage
-3. Проверьте консоль браузера на наличие ошибок
-4. Убедитесь, что CORS настроен правильно на бэкенде
-
-## 📄 Лицензия
-
-ISC
+Настройка Nginx описана в [`../deploy/README.md`](../deploy/README.md).

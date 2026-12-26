@@ -1,98 +1,78 @@
-<p align="center">
-  <a href="http://nestjs.com/" target="blank"><img src="https://nestjs.com/img/logo-small.svg" width="120" alt="Nest Logo" /></a>
-</p>
+# Giga-Vox Master Node (Backend)
 
-[circleci-image]: https://img.shields.io/circleci/build/github/nestjs/nest/master?token=abc123def456
-[circleci-url]: https://circleci.com/gh/nestjs/nest
+Управляющий сервер Giga-Vox на **NestJS 12** и **Node.js 24 Alpine** с PostgreSQL 17, Prisma 7, чистым WebSocket `/ws/node` для Go CPU-воркеров и Bearer-авторизованным SSE для веб-клиентов.
 
-  <p align="center">A progressive <a href="http://nodejs.org" target="_blank">Node.js</a> framework for building efficient and scalable server-side applications.</p>
-    <p align="center">
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/v/@nestjs/core.svg" alt="NPM Version" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/l/@nestjs/core.svg" alt="Package License" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/dm/@nestjs/common.svg" alt="NPM Downloads" /></a>
-<a href="https://circleci.com/gh/nestjs/nest" target="_blank"><img src="https://img.shields.io/circleci/build/github/nestjs/nest/master" alt="CircleCI" /></a>
-<a href="https://discord.gg/G7Qnnhy" target="_blank"><img src="https://img.shields.io/badge/discord-online-brightgreen.svg" alt="Discord"/></a>
-<a href="https://opencollective.com/nest#backer" target="_blank"><img src="https://opencollective.com/nest/backers/badge.svg" alt="Backers on Open Collective" /></a>
-<a href="https://opencollective.com/nest#sponsor" target="_blank"><img src="https://opencollective.com/nest/sponsors/badge.svg" alt="Sponsors on Open Collective" /></a>
-  <a href="https://paypal.me/kamilmysliwiec" target="_blank"><img src="https://img.shields.io/badge/Donate-PayPal-ff3f59.svg" alt="Donate us"/></a>
-    <a href="https://opencollective.com/nest#sponsor"  target="_blank"><img src="https://img.shields.io/badge/Support%20us-Open%20Collective-41B883.svg" alt="Support us"></a>
-  <a href="https://twitter.com/nestframework" target="_blank"><img src="https://img.shields.io/twitter/follow/nestframework.svg?style=social&label=Follow" alt="Follow us on Twitter"></a>
-</p>
-  <!--[![Backers on Open Collective](https://opencollective.com/nest/backers/badge.svg)](https://opencollective.com/nest#backer)
-  [![Sponsors on Open Collective](https://opencollective.com/nest/sponsors/badge.svg)](https://opencollective.com/nest#sponsor)-->
+## Стек и архитектура
 
-## Description
+- **Runtime & Framework:** Node.js 24+, NestJS 12, TypeScript 5.9 (strict mode)
+- **База данных:** PostgreSQL 17 + Prisma 7.10.1 (`@prisma/adapter-pg` / `pg`)
+- **Протокол воркеров:** чистый WebSocket `/ws/node` на `@nestjs/platform-ws` (`ws`), JSON-конверт `{ event, data }`, нативные `ping`/`pong`, аутентификация по заголовкам `Authorization: Bearer <NODE_TOKEN>` и `X-Node-Id`
+- **Realtime для клиентов:** Server-Sent Events (SSE) с заголовком `Authorization: Bearer` (токены никогда не передаются в query string)
+- **Планировщик (`TaskScheduler`):** FIFO-очередь в PostgreSQL (`PENDING`), capability-aware диспетчеризация по воркерам, автоматический возврат в очередь при сбое или истечении lease-таймаута (`maxAttempts = 3`), аудит-события `TaskEvent` и автоочистка временных загрузок
+- **Безопасность:** `RolesGuard`, проверка `Token.isActive` в БД в `JwtStrategy`, сравнение секретов через `crypto.timingSafeEqual`, fail-fast валидация слабых секретов в `production` (`JWT_SECRET >= 24`, `NODE_TOKEN >= 24`, `ADMIN_PASSWORD >= 12`), `helmet`, `@nestjs/throttler`
 
-[Nest](https://github.com/nestjs/nest) framework TypeScript starter repository.
+## Модули (`src/modules/`)
 
-## Project setup
+- `auth/` — вход администратора (`JWT`), проверка профиля и отзыв/выход
+- `tasks/` — приём аудио (файл/URL), очередь, SSE-стримы, повторный запуск (`retry`), история, статистика, мониторинг и внутренняя выдача файлов воркерам
+- `workers/` — реестр воркеров, WebSocket-шлюз `/ws/node`, агрегированные capabilities и состояние очереди
+- `tokens/` — CRUD API-токенов и статистика их использования
 
-```bash
-$ npm install
-```
+## Основные маршруты API
 
-## Compile and run the project
+Полная интерактивная спецификация доступна в Swagger UI: `GET /api/docs`.
 
-```bash
-# development
-$ npm run start
+| Группа | Маршруты | Назначение |
+| --- | --- | --- |
+| **Health** | `GET /`, `GET /api/health` | Состояние сервиса и БД |
+| **Auth** | `POST /api/v1/auth/login`, `GET /api/v1/auth/profile`, `POST /api/v1/auth/logout` | JWT-авторизация администратора |
+| **Transcription** | `POST /api/v1/transcription/submit`, `POST /api/v1/transcription/transcribe/file`, `POST /api/v1/transcription/transcribe/url` | Постановка задачи в очередь (файл или URL; legacy-алиасы `v3_*`/`v2_*` маппятся на `v4_rnnt`) |
+| **Tasks** | `GET /api/v1/transcription/task/:taskId`, `POST /api/v1/transcription/task/:taskId/retry`, `GET /api/v1/transcription/task/:taskId/audio` | Статус, результат, повторный запуск и потоковое воспроизведение аудио |
+| **History & Stats** | `GET /api/v1/transcription/history`, `GET /api/v1/transcription/stats`, `GET /api/v1/transcription/monitoring`, `GET /api/v1/transcription/all` | История, метрики и список задач |
+| **SSE (Bearer)** | `GET /api/v1/transcription/events`, `GET /api/v1/transcription/task/:taskId/events` | События кластера и live-прогресс задачи |
+| **Workers** | `GET /api/v1/workers`, `GET /api/v1/workers/capabilities`, `GET /api/v1/workers/queue-state`, `POST /api/v1/workers` | Подключённые воркеры, возможности кластера и состояние очереди |
+| **Admin Tokens** | `GET/POST /api/v1/admin/tokens`, `GET/PUT/DELETE /api/v1/admin/tokens/:id`, `GET /api/v1/admin/tokens/:id/statistics` | Управление API-токенами и аналитика (только `ADMIN`) |
+| **Internal** | `GET /api/internal/files/:taskId` | Загрузка временного аудиофайла воркером (по `NODE_TOKEN`) |
+| **Worker WS** | `ws(s)://<host>/ws/node` | Двусторонний канал связи с Go CPU-воркерами |
 
-# watch mode
-$ npm run start:dev
+## Переменные окружения
 
-# production mode
-$ npm run start:prod
-```
+Шаблон: [`backend/.env.example`](.env.example). Основные переменные:
 
-## Run tests
+- `PORT` (по умолчанию `3000`), `NODE_ENV`, `DATABASE_URL`
+- `API_PUBLIC_URL`, `CORS_ORIGINS`, `UPLOAD_DIR`
+- `JWT_SECRET`, `JWT_EXPIRES_IN`, `NODE_TOKEN`, `ADMIN_USERNAME`, `ADMIN_PASSWORD`
+- `DIARIZATION_FEATURE_ENABLED` (`false` по умолчанию)
 
-```bash
-# unit tests
-$ npm run test
+## Команды разработки
 
-# e2e tests
-$ npm run test:e2e
-
-# test coverage
-$ npm run test:cov
-```
-
-## Deployment
-
-When you're ready to deploy your NestJS application to production, there are some key steps you can take to ensure it runs as efficiently as possible. Check out the [deployment documentation](https://docs.nestjs.com/deployment) for more information.
-
-If you are looking for a cloud-based platform to deploy your NestJS application, check out [Mau](https://mau.nestjs.com), our official platform for deploying NestJS applications on AWS. Mau makes deployment straightforward and fast, requiring just a few simple steps:
+Требуется **Node.js 24+** и **PostgreSQL 17** (или 15+).
 
 ```bash
-$ npm install -g @nestjs/mau
-$ mau deploy
+cd backend
+cp .env.example .env
+npm ci
+
+# Prisma 7
+npx prisma validate
+npx prisma generate
+npx prisma migrate dev          # разработка
+npx prisma migrate deploy       # продакшен
+npx prisma studio               # GUI для БД
+
+# Запуск и сборка
+npm run dev                     # watch-режим (порт 3000)
+npm run build                   # production build (dist/)
+npm run start:prod              # запуск собранного dist/main
+
+# Проверки качества
+npx eslint "{src,test}/**/*.ts" --max-warnings 0
+npm run format
+npm test                        # unit-тесты (Jest)
+npm run test:cov                # покрытие
+npm run test:e2e                # e2e-тесты
 ```
 
-With Mau, you can deploy your application in just a few clicks, allowing you to focus on building features rather than managing infrastructure.
+## Production-деплой
 
-## Resources
-
-Check out a few resources that may come in handy when working with NestJS:
-
-- Visit the [NestJS Documentation](https://docs.nestjs.com) to learn more about the framework.
-- For questions and support, please visit our [Discord channel](https://discord.gg/G7Qnnhy).
-- To dive deeper and get more hands-on experience, check out our official video [courses](https://courses.nestjs.com/).
-- Deploy your application to AWS with the help of [NestJS Mau](https://mau.nestjs.com) in just a few clicks.
-- Visualize your application graph and interact with the NestJS application in real-time using [NestJS Devtools](https://devtools.nestjs.com).
-- Need help with your project (part-time to full-time)? Check out our official [enterprise support](https://enterprise.nestjs.com).
-- To stay in the loop and get updates, follow us on [X](https://x.com/nestframework) and [LinkedIn](https://linkedin.com/company/nestjs).
-- Looking for a job, or have a job to offer? Check out our official [Jobs board](https://jobs.nestjs.com).
-
-## Support
-
-Nest is an MIT-licensed open source project. It can grow thanks to the sponsors and support by the amazing backers. If you'd like to join them, please [read more here](https://docs.nestjs.com/support).
-
-## Stay in touch
-
-- Author - [Kamil Myśliwiec](https://twitter.com/kammysliwiec)
-- Website - [https://nestjs.com](https://nestjs.com/)
-- Twitter - [@nestframework](https://twitter.com/nestframework)
-
-## License
-
-Nest is [MIT licensed](https://github.com/nestjs/nest/blob/master/LICENSE).
+Используйте корневой `docker-compose.yml` и скрипт `./deploy-master.sh` — подробнее в [`../README.md`](../README.md) и [`../deploy/README.md`](../deploy/README.md).
